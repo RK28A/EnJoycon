@@ -1,0 +1,62 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Version à publier, par exemple v0.1.0"
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  exe:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Vérifier la version
+        shell: bash
+        run: |
+          version="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1 | tr -d '\r')"
+          if [ "$TAG" != "$version" ]; then
+            echo "::error::Le tag $TAG ne correspond pas à la version $version de Cargo.toml"
+            exit 1
+          fi
+
+      - name: Installer Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+
+      - name: Tests
+        run: cargo test --release --locked
+
+      - name: Compiler
+        run: cargo build --release --locked
+
+      - name: Publier
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp target/release/EnJoycon.exe EnJoycon.exe
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" EnJoycon.exe --clobber
+          else
+            gh release create "$TAG" EnJoycon.exe \
+              --target "$GITHUB_SHA" \
+              --title "EnJoycon $TAG" \
+              --generate-notes
+          fi
