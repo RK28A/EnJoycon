@@ -2,22 +2,16 @@ name: Release
 
 on:
   push:
+    branches: ["main", "claude/**"]
+    paths: ["Cargo.toml", ".github/workflows/release.yml"]
     tags: ["v*"]
   workflow_dispatch:
-    inputs:
-      tag:
-        description: "Version à publier, par exemple v0.1.0"
-        required: true
-      banc:
-        description: "Essayer aussi l'installation réelle des pilotes"
-        type: boolean
-        default: false
 
 permissions:
   contents: write
 
 concurrency:
-  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  group: release
   cancel-in-progress: false
 
 jobs:
@@ -25,38 +19,52 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 45
     env:
-      TAG: ${{ github.event.inputs.tag || github.ref_name }}
       CARGO_TERM_COLOR: always
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
     steps:
       - uses: actions/checkout@v7
 
-      - name: Vérifier la version
+      - name: Version à publier
+        id: version
         shell: bash
         run: |
-          version="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1 | tr -d '\r')"
-          if [ "$TAG" != "$version" ]; then
-            echo "::error::Le tag $TAG ne correspond pas à la version $version de Cargo.toml"
+          tag="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1 | tr -d '\r')"
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "$tag" ]; then
+            echo "::error::Le tag $GITHUB_REF_NAME ne correspond pas à la version $tag de Cargo.toml"
             exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if gh release view "$tag" --json assets --jq '.assets[].name' 2>/dev/null | tr -d '\r' | grep -qx EnJoycon.exe; then
+            echo "::notice::$tag est déjà publiée : rien à faire."
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "publish=true" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Installer Rust
+        if: steps.version.outputs.publish == 'true'
         run: |
           rustup toolchain install stable --profile minimal --no-self-update
           rustup default stable
 
       - name: Tests
+        if: steps.version.outputs.publish == 'true'
         run: cargo test --release --locked
 
       - name: Vérifier les installateurs épinglés
+        if: steps.version.outputs.publish == 'true'
         run: cargo test --release --locked -- --ignored --nocapture pinned
 
       - name: Compiler
+        if: steps.version.outputs.publish == 'true'
         run: cargo build --release --locked
 
       - name: Publier
+        if: steps.version.outputs.publish == 'true'
         shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
         run: |
           cp target/release/EnJoycon.exe EnJoycon.exe
           if gh release view "$TAG" >/dev/null 2>&1; then
@@ -65,21 +73,6 @@ jobs:
             gh release create "$TAG" EnJoycon.exe \
               --target "$GITHUB_SHA" \
               --title "EnJoycon $TAG" \
-              --generate-notes
+              --notes-file .github/notes.md
           fi
-
-      - name: Banc d'essai ViGEmBus
-        if: inputs.banc
-        continue-on-error: true
-        timeout-minutes: 8
-        env:
-          ENJOYCON_BANC: "1"
-        run: cargo test --release --locked -- --ignored --nocapture --test-threads=1 bench_vigembus
-
-      - name: Banc d'essai HidHide
-        if: inputs.banc
-        continue-on-error: true
-        timeout-minutes: 8
-        env:
-          ENJOYCON_BANC: "1"
-        run: cargo test --release --locked -- --ignored --nocapture --test-threads=1 bench_hidhide
+          gh release view "$TAG" --json url,assets --jq '"\(.url) : \([.assets[].name] | join(", "))"'
