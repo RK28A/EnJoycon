@@ -116,6 +116,27 @@ fn allows(listing: &str, exe: &str) -> bool {
         })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Standing {
+    Listed,
+    Missing,
+    Unreadable,
+}
+
+fn standing(listing: &str, exe: &str) -> Standing {
+    let cut = listing
+        .lines()
+        .rfind(|line| !line.trim().is_empty())
+        .is_some_and(|line| !line.trim_end().ends_with('"'));
+    if allows(listing, exe) {
+        Standing::Listed
+    } else if cut {
+        Standing::Unreadable
+    } else {
+        Standing::Missing
+    }
+}
+
 fn quoted(id: &str) -> String {
     format!("\"{}\"", id.to_lowercase())
 }
@@ -214,9 +235,9 @@ impl<C: Cli> Hider<C> {
             .is_some_and(|out| flag(&out, "--inv-on", "--inv-off") == Some(true))
     }
 
-    fn allowed(&mut self) -> Option<bool> {
+    fn standing(&mut self) -> Option<Standing> {
         let apps = self.cli.run("--app-list", None)?;
-        Some(allows(&apps, &self.exe))
+        Some(standing(&apps, &self.exe))
     }
 
     fn hidden(&mut self) -> Option<String> {
@@ -243,11 +264,13 @@ impl<C: Cli> Hider<C> {
         if self.exe.is_empty() {
             return Err(Shield::Denied);
         }
-        if !self.allowed().ok_or(Shield::Silent)? {
+        if self.standing().ok_or(Shield::Silent)? != Standing::Listed {
             let exe = self.exe.clone();
-            let _ = self.cli.run("--app-reg", Some(&exe));
-            if self.allowed() != Some(true) {
-                return Err(Shield::Denied);
+            let accepted = self.cli.run("--app-reg", Some(&exe)).is_some();
+            match self.standing() {
+                Some(Standing::Listed) => {}
+                Some(Standing::Unreadable) if accepted => {}
+                _ => return Err(Shield::Denied),
             }
         }
         let listed = self.hidden().ok_or(Shield::Silent)?;
@@ -365,16 +388,22 @@ mod tests {
                 "--cloak-on" => self.cloak = true,
                 "--cloak-off" => self.cloak = false,
                 "--app-reg" => {
-                    if self.apps.contains(&arg) {
-                        return None;
-                    }
-                    if !self.deaf {
+                    if !self.deaf && !self.apps.contains(&arg) {
                         self.apps.push(arg);
+                        self.apps.sort();
                     }
                 }
                 "--app-list" => {
                     for app in &self.apps {
-                        out += &format!("--app-reg \"{app}\"\r\n");
+                        out += "--app-reg \"";
+                        for c in app.chars() {
+                            match c {
+                                '\0'..='\u{7F}' => out.push(c),
+                                '\u{80}'..='\u{FF}' => out.push('\u{FFFD}'),
+                                _ => return Some(out),
+                            }
+                        }
+                        out += "\"\r\n";
                     }
                 }
                 "--dev-list" => {
@@ -483,7 +512,7 @@ mod tests {
         h.cli.apps = ids(&[elsewhere]);
         let mut memo = Ledger::default();
         assert_eq!(h.sync(true, &mut memo, &ids(&[LEFT])), Shield::Active(1));
-        assert_eq!(h.cli.apps, ids(&[elsewhere, here]));
+        assert_eq!(h.cli.apps, ids(&[here, elsewhere]));
 
         let mut refused = Hider::new(Fake::default(), here.to_owned());
         refused.cli.apps = ids(&[elsewhere]);
@@ -492,6 +521,68 @@ mod tests {
         assert_eq!(refused.sync(true, &mut memo, &ids(&[LEFT])), Shield::Denied);
         assert!(refused.cli.hidden.is_empty());
         assert!(!refused.cli.cloak);
+    }
+
+    #[test]
+    fn a_listing_cut_short_is_settled_by_the_registration_itself() {
+        let far = r"C:\Users\ゲーム\EnJoycon.exe";
+        let mut h = Hider::new(Fake::default(), far.to_owned());
+        let mut memo = Ledger::default();
+        assert_eq!(h.sync(true, &mut memo, &ids(&[LEFT])), Shield::Active(1));
+        assert_eq!(
+            h.cli.tail(0)[..5],
+            [
+                "--cloak-state".to_owned(),
+                "--inv-state".to_owned(),
+                "--app-list".to_owned(),
+                format!("--app-reg {far}"),
+                "--app-list".to_owned(),
+            ]
+        );
+
+        let mut behind = Hider::new(Fake::default(), r"D:\Jeux\EnJoycon.exe".to_owned());
+        behind.cli.apps = ids(&[r"C:\Игры\Outil.exe"]);
+        let mut memo = Ledger::default();
+        assert_eq!(
+            behind.sync(true, &mut memo, &ids(&[LEFT])),
+            Shield::Active(1)
+        );
+        assert_eq!(behind.cli.apps.len(), 2);
+
+        let mut unsure = Hider::new(Fake::default(), far.to_owned());
+        unsure.cli.mute = vec!["--app-reg"];
+        let mut memo = Ledger::default();
+        assert_eq!(unsure.sync(true, &mut memo, &ids(&[LEFT])), Shield::Denied);
+        assert!(unsure.cli.hidden.is_empty());
+
+        let mut ignored = Hider::new(Fake::default(), far.to_owned());
+        ignored.cli.deaf = true;
+        let mut memo = Ledger::default();
+        assert_eq!(ignored.sync(true, &mut memo, &ids(&[LEFT])), Shield::Denied);
+        assert!(ignored.cli.hidden.is_empty());
+        assert_eq!(memo, Ledger::default());
+    }
+
+    #[test]
+    fn reads_the_listing_a_real_hidhide_printed() {
+        let temp = r"C:\Users\RUNNER~1\AppData\Local\Temp\enjoycon-banc-2648-";
+        let cli = r"C:\Program Files\Nefarius Software Solutions\HidHide\x64\HidHideCLI.exe";
+        let built = r"D:\a\EnJoycon\EnJoycon\target\release\EnJoycon.exe";
+        let accented = format!("{temp}Jeux vid\u{FFFD}o\\EnJoycon \u{FFFD}t\u{FFFD}.exe");
+        let whole =
+            format!("--app-reg \"{cli}\"\r\n--app-reg \"{accented}\"\r\n--app-reg \"{built}\"\r\n");
+        let cut = format!("--app-reg \"{cli}\"\r\n--app-reg \"{accented}\"\r\n--app-reg \"{temp}");
+        let latin = format!(r"{temp}Jeux vidéo\EnJoycon été.exe");
+        let kana = format!(r"{temp}ゲーム ソ\EnJoycon été.exe");
+
+        assert_eq!(standing(&whole, built), Standing::Listed);
+        assert_eq!(standing(&whole, &latin), Standing::Listed);
+        assert_eq!(standing(&whole, &kana), Standing::Missing);
+        assert_eq!(standing(&cut, &latin), Standing::Listed);
+        assert_eq!(standing(&cut, &kana), Standing::Unreadable);
+        assert_eq!(standing(&cut, built), Standing::Unreadable);
+        assert_eq!(standing("", built), Standing::Missing);
+        assert_eq!(standing(&format!("{whole}\r\n"), &kana), Standing::Missing);
     }
 
     #[test]

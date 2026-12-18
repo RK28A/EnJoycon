@@ -100,13 +100,6 @@ fn raw(cli: &Path, command: &str) {
     }
 }
 
-fn bytes(cli: &Path, command: &str) {
-    if let Ok(out) = Command::new(cli).arg(command).stdin(Stdio::null()).output() {
-        let hex: Vec<String> = out.stdout.iter().map(|b| format!("{b:02x}")).collect();
-        println!("> {command} (octets) : {}", hex.join(" "));
-    }
-}
-
 fn shell(program: &str, args: &[&str]) {
     let output = Command::new(program)
         .args(args)
@@ -255,13 +248,6 @@ fn bench_hidhide_installs_and_hides_a_device() {
         raw(&cli, command);
     }
 
-    let exe = platform::executable();
-    for round in 1..=2 {
-        shell(cli.to_str().unwrap(), &["--app-reg", &exe]);
-        println!("(inscription n° {round} du même exécutable)");
-    }
-    shell("cmd.exe", &["/c", "chcp"]);
-
     let mut copies = Vec::new();
     for name in ["Jeux vidéo", "ゲーム ソ"] {
         let folder = scratch(name);
@@ -274,14 +260,6 @@ fn bench_hidhide_installs_and_hides_a_device() {
         let seen = elsewhere.sync(true, &mut memo, &target);
         println!("masquage depuis la copie : {seen:?}, mémoire {memo:?}");
         raw(&cli, "--app-list");
-        bytes(&cli, "--app-list");
-        shell(
-            "reg.exe",
-            &[
-                "query",
-                r"HKLM\SYSTEM\CurrentControlSet\Services\HidHide\Parameters",
-            ],
-        );
         let back = elsewhere.sync(false, &mut memo, &target);
         println!("retour : {back:?}, mémoire {memo:?}");
         for command in ["--dev-list", "--cloak-state"] {
