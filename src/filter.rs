@@ -389,6 +389,7 @@ pub struct DriftFilter {
     anchor: V2,
     home: V2,
     tentative: bool,
+    presumed: bool,
     exit_run: u32,
     excursion: f32,
     settle_since: f64,
@@ -430,6 +431,7 @@ impl DriftFilter {
             anchor: V2::ZERO,
             home: V2::ZERO,
             tentative: false,
+            presumed: false,
             exit_run: 0,
             excursion: 0.0,
             settle_since: 0.0,
@@ -510,6 +512,10 @@ impl DriftFilter {
         self.excursion = 0.0;
         self.rebound = 0.0;
         self.t0 = self.last_t;
+        self.presumed = false;
+        if self.started {
+            self.presume(self.last_raw);
+        }
     }
 
     pub fn calibrate(&mut self) {
@@ -565,6 +571,7 @@ impl DriftFilter {
             self.tight = Window::begin(raw, t, false);
             self.loose = Window::begin(raw, t, false);
             self.euro.reset(raw);
+            self.presume(raw);
         }
         let dt_real = ((t - self.last_t) as f32).max(0.0);
         if dt_real > 0.0 {
@@ -591,7 +598,39 @@ impl DriftFilter {
         self.last_out
     }
 
+    fn presume(&mut self, p: V2) {
+        if p.len() > self.settings.max_drift {
+            return;
+        }
+        self.state = StickState::Released;
+        self.presumed = true;
+        self.anchor = p;
+        self.tentative = self.has_trusted() && self.cluster_at(p).is_none();
+        self.exit_run = 0;
+    }
+
+    fn judge(&mut self, t: f64) -> bool {
+        match self.evaluate(t) {
+            Verdict::Release(q, evidence) => {
+                self.release(q, evidence);
+                true
+            }
+            Verdict::Candidate(q) => {
+                self.learn(q, SCORE_CANDIDATE, false);
+                self.tight.noted = true;
+                false
+            }
+            Verdict::Keep => false,
+        }
+    }
+
     fn step_released(&mut self, p: V2, t: f64, dt: f32) -> V2 {
+        if self.presumed {
+            self.bootstrap_noise();
+            if self.judge(t) {
+                return V2::ZERO;
+            }
+        }
         let dev = p.dist(self.anchor);
         let exit = self.exit_radius();
         if dev > exit {
@@ -610,12 +649,14 @@ impl DriftFilter {
                 if moved.len() <= self.settings.max_drift.max(self.anchor.len()) {
                     self.anchor = moved;
                 }
-                let k = (dt / 1.5).min(1.0);
-                let var = self.noise * self.noise;
-                self.noise = (var + k * (dev * dev - var))
-                    .max(0.0)
-                    .sqrt()
-                    .clamp(NOISE_MIN, NOISE_MAX);
+                if !self.presumed {
+                    let k = (dt / 1.5).min(1.0);
+                    let var = self.noise * self.noise;
+                    self.noise = (var + k * (dev * dev - var))
+                        .max(0.0)
+                        .sqrt()
+                        .clamp(NOISE_MIN, NOISE_MAX);
+                }
             }
         }
         self.center = self.anchor;
@@ -625,17 +666,8 @@ impl DriftFilter {
     fn step_active(&mut self, p: V2, t: f64, dt: f32) -> V2 {
         self.bootstrap_noise();
         self.excursion = self.excursion.max(p.dist(self.center));
-        let verdict = self.evaluate(t);
-        match verdict {
-            Verdict::Release(q, evidence) => {
-                self.release(q, evidence);
-                return V2::ZERO;
-            }
-            Verdict::Candidate(q) => {
-                self.learn(q, SCORE_CANDIDATE, false);
-                self.tight.noted = true;
-            }
-            Verdict::Keep => {}
+        if self.judge(t) {
+            return V2::ZERO;
         }
 
         let r = p.dist(self.center);
@@ -751,6 +783,7 @@ impl DriftFilter {
             Evidence::Manual => self.learn(q, 5.0, false),
         }
         self.state = StickState::Released;
+        self.presumed = false;
         self.anchor = q;
         self.center = q;
         self.tentative = weak && self.has_trusted() && self.cluster_at(q).is_none();
@@ -813,6 +846,7 @@ impl DriftFilter {
             c.c = c.c.lerp(self.anchor, 0.1);
         }
         self.state = StickState::Active;
+        self.presumed = false;
         self.center = if self.tentative {
             self.trusted_near(self.home).unwrap_or(self.anchor)
         } else {

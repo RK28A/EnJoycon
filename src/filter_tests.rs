@@ -198,6 +198,109 @@ fn startup_blocks_drift_without_touching() {
 }
 
 #[test]
+fn drift_stays_silent_from_the_first_sample() {
+    for (seed, noise, drift) in [
+        (60u64, 0.0006f32, V2::new(0.2, -0.05)),
+        (61, 0.004, V2::new(-0.12, 0.09)),
+        (62, 0.0, V2::new(0.03, 0.27)),
+    ] {
+        let mut rig = Rig::balanced(seed);
+        rig.stick.drift = drift;
+        rig.stick.noise = noise;
+        rig.run(2.5);
+        assert!(rig.log.iter().all(|r| r.out == V2::ZERO), "cas {seed}");
+        let v = rig.filter.view();
+        assert_eq!(v.state, StickState::Released, "cas {seed}");
+        assert!(v.cluster_count > 0, "cas {seed}: repos non appris");
+        assert!(v.center.dist(drift) < 0.02, "cas {seed}: {:?}", v.center);
+    }
+    for (seed, hz, chatty) in [(63u64, 125.0, false), (64, 250.0, true)] {
+        let mut rig = Rig::xbox(seed, hz, chatty);
+        rig.stick.drift = V2::new(0.13, -0.05);
+        rig.run(2.5);
+        assert!(rig.log.iter().all(|r| r.out == V2::ZERO), "{hz} Hz");
+        assert!(rig.filter.view().cluster_count > 0, "{hz} Hz");
+    }
+}
+
+#[test]
+fn a_stick_grabbed_right_after_startup_is_measured_from_where_it_lay() {
+    let mut rig = Rig::balanced(65);
+    let drift = V2::new(0.15, 0.1);
+    rig.stick.drift = drift;
+    rig.run(0.2);
+    assert_eq!(rig.filter.view().cluster_count, 0);
+    let t0 = rig.t;
+    rig.push(V2::new(0.2, 0.0), 30.0, 0.35);
+    let rows: Vec<&Row> = rig.since(t0).collect();
+    let moved = rows.iter().position(|r| r.raw.dist(drift) > 0.12).unwrap();
+    let answered = rows.iter().position(|r| r.out.len() > 0.05).unwrap();
+    assert!(
+        answered <= moved,
+        "réponse {answered} après mouvement {moved}"
+    );
+    let last = rows.last().unwrap();
+    assert_eq!(last.state, StickState::Active);
+    assert!(last.out.x > 0.1 && last.out.x < 0.22, "{:?}", last.out);
+    assert!(last.out.y.abs() < 0.04, "{:?}", last.out);
+}
+
+#[test]
+fn a_stick_already_pushed_at_startup_passes_at_once() {
+    let mut rig = Rig::balanced(66);
+    rig.stick.drift = V2::new(0.1, 0.05);
+    rig.stick.hold(V2::new(0.8, 0.0), 40.0);
+    for _ in 0..200 {
+        rig.stick.step(0.005);
+    }
+    rig.run(0.4);
+    assert!(rig.log.iter().all(|r| r.state == StickState::Active));
+    assert!(rig.log.iter().all(|r| r.out.x > 0.6));
+}
+
+#[test]
+fn a_small_tilt_held_at_startup_wakes_up_when_it_moves() {
+    let mut rig = Rig::balanced(68);
+    rig.stick.hold(V2::new(0.15, 0.0), 40.0);
+    for _ in 0..200 {
+        rig.stick.step(0.005);
+    }
+    rig.run(0.3);
+    let t0 = rig.t;
+    rig.push(V2::new(-0.9, 0.0), 45.0, 0.4);
+    let rows: Vec<&Row> = rig.since(t0).collect();
+    let moved = rows.iter().position(|r| r.raw.x < 0.0).unwrap();
+    let answered = rows.iter().position(|r| r.out.len() > 0.05).unwrap();
+    assert!(
+        answered <= moved,
+        "réponse {answered} après mouvement {moved}"
+    );
+    assert!(rows.last().unwrap().out.x < -0.85);
+    let t1 = rig.t;
+    rig.release(1.0);
+    let v = rig.filter.view();
+    assert_eq!(v.state, StickState::Released);
+    assert!(v.center.len() < 0.03, "{:?}", v.center);
+    let (leaking, total) = rig.leak(t1, 0.25);
+    assert!(total > 0);
+    assert_eq!(leaking, 0);
+}
+
+#[test]
+fn forgetting_keeps_the_drift_silent() {
+    let mut rig = Rig::balanced(67);
+    rig.stick.drift = V2::new(0.18, -0.07);
+    rig.warm_up();
+    rig.run(1.0);
+    rig.filter.forget();
+    assert_eq!(rig.filter.view().cluster_count, 0);
+    let t0 = rig.t;
+    rig.run(2.0);
+    assert!(rig.since(t0).all(|r| r.out == V2::ZERO));
+    assert!(rig.filter.view().cluster_count > 0);
+}
+
+#[test]
 fn learns_steady_drift_from_releases() {
     let mut rig = Rig::balanced(2);
     rig.stick.drift = V2::new(0.14, -0.06);

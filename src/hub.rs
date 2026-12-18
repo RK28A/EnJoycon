@@ -1595,10 +1595,10 @@ mod tests {
         let last_press = seen.iter().rfind(|s| s.buttons != 0).copied().unwrap();
         assert_eq!(last_press.buttons, pressed.buttons);
         assert_eq!((last_press.lt, last_press.rt), (255, 40));
-        assert_eq!(
-            (last_press.lx, last_press.ly, last_press.rx, last_press.ry),
-            (0, 0, 0, 0),
-            "la dérive au repos doit disparaître"
+        assert!(
+            seen.iter()
+                .all(|s| (s.lx, s.ly, s.rx, s.ry) == (0, 0, 0, 0)),
+            "la dérive ne doit jamais atteindre les jeux"
         );
         assert_eq!(seen.last(), Some(&PadState::default()));
         let shakes = lock(&shakes).clone();
