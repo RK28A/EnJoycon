@@ -8,17 +8,16 @@ mod app;
 mod config;
 mod filter;
 mod gauge;
-#[cfg(windows)]
-mod hid;
 mod hide;
 mod hub;
-mod joycon;
 mod platform;
 mod setup;
 mod sim;
 mod theme;
 mod vpad;
 mod widgets;
+#[cfg(windows)]
+mod xinput;
 
 #[cfg(all(test, windows))]
 mod bench_tests;
@@ -30,6 +29,9 @@ use eframe::egui;
 const ICON_SIZE: u32 = 64;
 
 fn main() {
+    if std::env::args().any(|a| a == platform::PROBE_FLAG) {
+        platform::answer_probe();
+    }
     std::panic::set_hook(Box::new(|info| {
         platform::alert(&format!("EnJoycon a rencontré une erreur.\n\n{info}"), true);
         std::process::exit(1);

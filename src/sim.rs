@@ -47,6 +47,7 @@ pub struct SimStick {
     pub wander: f32,
     pub tremor: f32,
     pub damping: f32,
+    pub counts: f32,
     pos: V2,
     vel: V2,
     thumb: Option<(V2, f32)>,
@@ -69,6 +70,7 @@ impl SimStick {
             wander: 0.0,
             tremor: 0.003,
             damping: 0.6,
+            counts: COUNTS,
             pos: V2::ZERO,
             vel: V2::ZERO,
             thumb: None,
@@ -166,8 +168,8 @@ impl SimStick {
             s = self.rng.direction() * self.rng.range(0.45, 1.0);
         }
         V2::new(
-            (s.x * COUNTS).round() / COUNTS,
-            (s.y * COUNTS).round() / COUNTS,
+            (s.x * self.counts).round() / self.counts,
+            (s.y * self.counts).round() / self.counts,
         )
         .clamp_len(1.15)
     }

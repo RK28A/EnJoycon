@@ -1,29 +1,32 @@
 use crate::config::{Config, LearnedDevice, Settings};
 use crate::filter::{CalibrationOutcome, DriftFilter, StickView, V2};
 use crate::hide::{self, Hider, Ledger, Shield};
-use crate::joycon::{Buttons, Kind};
 use crate::platform::{self, HidHideCli};
 use crate::setup::{self, Backend, Failure, Fault, Job, Launch, Package, Step, Tool};
 use crate::sim::{SimPlayer, SimStick};
-use crate::vpad::{self, Driver, DriverStatus, PadState, Part, Role, VirtualPad};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use crate::vpad::{xb, Driver, DriverStatus, PadState, PlugError, Rumble, VirtualPad};
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub const TRACE_LEN: usize = 900;
-pub const MAX_PADS: usize = 4;
+pub const TRACE_LEN: usize = 1600;
+pub const MAX_PADS: usize = 2;
 const STALE_AFTER: f64 = 0.3;
-const SCAN_EVERY: Duration = Duration::from_millis(2000);
+const SCAN_EVERY: Duration = Duration::from_millis(1000);
 const DRIVER_RETRY: Duration = Duration::from_millis(3000);
+const ROOM_RETRY: Duration = Duration::from_secs(20);
 const SHIELD_RETRY: Duration = Duration::from_secs(10);
 const SAVE_DELAY: Duration = Duration::from_millis(1500);
 const LEARN_PUBLISH: f64 = 20.0;
 const TICK: Duration = Duration::from_millis(250);
-const DEMO_PERIOD: Duration = Duration::from_millis(15);
+const DEMO_PERIOD: Duration = Duration::from_millis(8);
 const DEMO_PAUSE: f64 = 3.0;
+const DEMO_BEAT: f64 = 1.1;
+const PROBE_SETTLE: Duration = Duration::from_millis(1500);
+const PROBE_RETRY: Duration = Duration::from_secs(20);
 
 pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -75,13 +78,19 @@ impl Backend for Queued<'_> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Link {
+    #[default]
+    Unknown,
+    Wired,
+    Wireless,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Frame {
-    pub buttons: Buttons,
-    pub left: Option<V2>,
-    pub right: Option<V2>,
-    pub battery: u8,
-    pub charging: bool,
+    pub pad: PadState,
+    pub battery: Option<u8>,
+    pub link: Link,
 }
 
 pub enum Poll {
@@ -92,7 +101,7 @@ pub enum Poll {
 
 pub trait Source: Send {
     fn poll(&mut self) -> Poll;
-    fn set_player(&mut self, _index: usize) {}
+    fn rumble(&mut self, _rumble: Rumble) {}
     fn close(&mut self) {}
 }
 
@@ -102,13 +111,9 @@ pub trait Scanner: Send {
 
 #[derive(Clone, Debug)]
 pub struct DeviceInfo {
-    pub kind: Kind,
     pub key: String,
-    pub instance: Option<String>,
-    pub wired: bool,
+    pub port: u8,
     pub simulated: bool,
-    pub body: [u8; 3],
-    pub buttons: [u8; 3],
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -129,15 +134,38 @@ pub struct StickSnapshot {
 pub struct DeviceSnapshot {
     pub uid: u64,
     pub info: DeviceInfo,
-    pub buttons: Buttons,
-    pub battery: u8,
-    pub charging: bool,
+    pub pad: PadState,
+    pub battery: Option<u8>,
+    pub link: Link,
     pub rate: f32,
-    pub role: Option<Role>,
-    pub pad: Option<usize>,
+    pub index: Option<usize>,
     pub pad_live: bool,
     pub last_seen: f64,
-    pub sticks: [Option<StickSnapshot>; 2],
+    pub sticks: [StickSnapshot; 2],
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Sight {
+    #[default]
+    Unknown,
+    Clear,
+    Leaking,
+    Shifted,
+    Blind,
+}
+
+pub fn judge(seen: u8, pads: usize) -> Sight {
+    let visible = (seen & 0x0F).count_ones() as usize;
+    let wanted = (1u8 << pads.min(4)) - 1;
+    if visible > pads {
+        Sight::Leaking
+    } else if visible < pads {
+        Sight::Blind
+    } else if seen & 0x0F == wanted {
+        Sight::Clear
+    } else {
+        Sight::Shifted
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -147,7 +175,10 @@ pub struct Snapshot {
     pub driver: DriverStatus,
     pub setup: [Job; Tool::COUNT],
     pub shield: Shield,
+    pub sight: Sight,
     pub demo: bool,
+    pub crowded: bool,
+    pub cramped: bool,
     pub supported: bool,
     pub devices: Vec<DeviceSnapshot>,
 }
@@ -160,7 +191,10 @@ impl Default for Snapshot {
             driver: DriverStatus::Missing,
             setup: [Job::Idle; Tool::COUNT],
             shield: Shield::Unavailable,
+            sight: Sight::Unknown,
             demo: false,
+            crowded: false,
+            cramped: false,
             supported: false,
             devices: Vec::new(),
         }
@@ -184,20 +218,21 @@ impl StickLive {
 }
 
 struct Live {
-    buttons: Buttons,
-    battery: u8,
-    charging: bool,
+    pad: PadState,
+    battery: Option<u8>,
+    link: Link,
     rate: f32,
     last_seen: f64,
-    sticks: [Option<StickLive>; 2],
+    sticks: [StickLive; 2],
 }
 
 #[derive(Clone)]
 struct Assignment {
-    role: Role,
     index: usize,
     slot: Arc<PadSlot>,
 }
+
+type Grab = Arc<Mutex<Option<(usize, V2)>>>;
 
 enum Command {
     Calibrate(usize),
@@ -210,12 +245,11 @@ pub struct Device {
     live: Mutex<Live>,
     assignment: Mutex<Option<Assignment>>,
     commands: Mutex<Vec<Command>>,
-    grab: Arc<Mutex<Option<V2>>>,
+    grab: Grab,
     stop: AtomicBool,
 }
 
 struct SlotInner {
-    parts: [Part; 2],
     target: Option<Box<dyn VirtualPad>>,
     sent: Option<PadState>,
     failure: Option<String>,
@@ -229,7 +263,6 @@ impl PadSlot {
     fn new() -> Self {
         Self {
             inner: Mutex::new(SlotInner {
-                parts: [Part::default(); 2],
                 target: None,
                 sent: None,
                 failure: None,
@@ -237,10 +270,8 @@ impl PadSlot {
         }
     }
 
-    fn update(&self, seat: usize, part: Part) {
+    fn submit(&self, state: PadState) {
         let mut s = lock(&self.inner);
-        s.parts[seat] = part;
-        let state = PadState::combine(&s.parts);
         if s.sent == Some(state) {
             return;
         }
@@ -251,12 +282,6 @@ impl PadSlot {
                 s.target = None;
             }
         }
-    }
-
-    fn reset(&self) {
-        let mut s = lock(&self.inner);
-        s.parts = [Part::default(); 2];
-        s.sent = None;
     }
 
     fn attach(&self, target: Box<dyn VirtualPad>) {
@@ -272,6 +297,19 @@ impl PadSlot {
     fn take_failure(&self) -> Option<String> {
         lock(&self.inner).failure.take()
     }
+
+    fn rumble(&self) -> Rumble {
+        lock(&self.inner)
+            .target
+            .as_ref()
+            .map_or(Rumble::default(), |target| target.rumble())
+    }
+
+    fn seat(&self, player: usize) {
+        if let Some(target) = lock(&self.inner).target.as_mut() {
+            target.seat(player);
+        }
+    }
 }
 
 struct State {
@@ -283,7 +321,12 @@ struct State {
     driver: DriverStatus,
     setup: [Job; Tool::COUNT],
     shield: Shield,
+    sight: Sight,
+    sight_epoch: u64,
+    probing: bool,
     demo: bool,
+    crowded: bool,
+    cramped: bool,
     reassign: bool,
     recheck: bool,
     dirty: Option<Instant>,
@@ -301,30 +344,6 @@ pub struct Hub {
     stopping: AtomicBool,
     supported: AtomicBool,
     threads: Mutex<Vec<JoinHandle<()>>>,
-}
-
-pub fn plan(devices: &[(u64, Kind)], merge: bool) -> Vec<Vec<(u64, Role)>> {
-    let of = |kind: Kind| devices.iter().filter(move |d| d.1 == kind).map(|d| d.0);
-    let lefts: Vec<u64> = of(Kind::JoyConL).collect();
-    let rights: Vec<u64> = of(Kind::JoyConR).collect();
-    let pairs = if merge {
-        lefts.len().min(rights.len())
-    } else {
-        0
-    };
-    let mut groups: Vec<Vec<(u64, Role)>> = Vec::new();
-    for i in 0..pairs {
-        groups.push(vec![
-            (lefts[i], Role::PairLeft),
-            (rights[i], Role::PairRight),
-        ]);
-    }
-    groups.extend(lefts[pairs..].iter().map(|&u| vec![(u, Role::SoloLeft)]));
-    groups.extend(rights[pairs..].iter().map(|&u| vec![(u, Role::SoloRight)]));
-    groups.extend(of(Kind::Pro).map(|u| vec![(u, Role::Pro)]));
-    groups.sort_by_key(|g| g.iter().map(|m| m.0).min());
-    groups.truncate(MAX_PADS);
-    groups
 }
 
 impl Hub {
@@ -354,7 +373,12 @@ impl Hub {
                 driver: DriverStatus::Missing,
                 setup: [Job::Idle; Tool::COUNT],
                 shield: Shield::Unavailable,
+                sight: Sight::Unknown,
+                sight_epoch: 0,
+                probing: false,
                 demo: false,
+                crowded: false,
+                cramped: false,
                 reassign: false,
                 recheck: false,
                 dirty: None,
@@ -395,9 +419,6 @@ impl Hub {
         if st.settings == before {
             return;
         }
-        if st.settings.merge_pair != before.merge_pair {
-            st.reassign = true;
-        }
         if st.settings.hide_originals != before.hide_originals {
             st.recheck = true;
         }
@@ -430,7 +451,7 @@ impl Hub {
         }
     }
 
-    pub fn grab(&self, uid: u64, target: Option<V2>) {
+    pub fn grab(&self, uid: u64, target: Option<(usize, V2)>) {
         if let Some(dev) = self.device(uid) {
             *lock(&dev.grab) = target;
         }
@@ -491,12 +512,8 @@ impl Hub {
         if tool == Tool::HidHide {
             match outcome {
                 Ok(_) => st.hidhide_installed = Some(unix_now()),
-                Err(failure) => {
-                    st.settings.hide_originals = false;
-                    if failure != Failure::Stalled {
-                        st.hidhide_installed = None;
-                    }
-                }
+                Err(Failure::Stalled) => {}
+                Err(_) => st.hidhide_installed = None,
             }
             st.dirty.get_or_insert_with(Instant::now);
         }
@@ -532,7 +549,10 @@ impl Hub {
             into.driver = st.driver.clone();
             into.setup = st.setup;
             into.shield = st.shield;
+            into.sight = st.sight;
             into.demo = st.demo;
+            into.crowded = st.crowded;
+            into.cramped = st.cramped;
             st.devices.clone()
         };
         into.now = self.now();
@@ -543,15 +563,14 @@ impl Hub {
                 into.devices.push(DeviceSnapshot {
                     uid: dev.uid,
                     info: dev.info.clone(),
-                    buttons: Buttons::default(),
-                    battery: 0,
-                    charging: false,
+                    pad: PadState::default(),
+                    battery: None,
+                    link: Link::Unknown,
                     rate: 0.0,
-                    role: None,
-                    pad: None,
+                    index: None,
                     pad_live: false,
                     last_seen: 0.0,
-                    sticks: [None, None],
+                    sticks: [StickSnapshot::default(), StickSnapshot::default()],
                 });
             }
             let snap = &mut into.devices[i];
@@ -560,26 +579,19 @@ impl Hub {
                 snap.info = dev.info.clone();
             }
             let assignment = lock(&dev.assignment).clone();
-            snap.role = assignment.as_ref().map(|a| a.role);
-            snap.pad = assignment.as_ref().map(|a| a.index);
+            snap.index = assignment.as_ref().map(|a| a.index);
             snap.pad_live = assignment.as_ref().is_some_and(|a| a.slot.plugged());
             let live = lock(&dev.live);
-            snap.buttons = live.buttons;
+            snap.pad = live.pad;
             snap.battery = live.battery;
-            snap.charging = live.charging;
+            snap.link = live.link;
             snap.rate = live.rate;
             snap.last_seen = live.last_seen;
             for (dst, src) in snap.sticks.iter_mut().zip(live.sticks.iter()) {
-                match src {
-                    None => *dst = None,
-                    Some(src) => {
-                        let dst = dst.get_or_insert_with(StickSnapshot::default);
-                        dst.view = src.view;
-                        dst.notice = src.notice;
-                        dst.trace.clear();
-                        dst.trace.extend(src.trace.iter().copied());
-                    }
-                }
+                dst.view = src.view;
+                dst.notice = src.notice;
+                dst.trace.clear();
+                dst.trace.extend(src.trace.iter().copied());
             }
         }
     }
@@ -627,13 +639,7 @@ impl Hub {
         self.run_device_with(info, &mut *source, Arc::new(Mutex::new(None)));
     }
 
-    fn run_device_with(
-        self: &Arc<Self>,
-        info: DeviceInfo,
-        source: &mut dyn Source,
-        grab: Arc<Mutex<Option<V2>>>,
-    ) {
-        let kind = info.kind;
+    fn run_device_with(self: &Arc<Self>, info: DeviceInfo, source: &mut dyn Source, grab: Grab) {
         let (learned, mut settings) = {
             let st = lock(&self.state);
             let learned = if info.simulated {
@@ -645,24 +651,19 @@ impl Hub {
         };
         let mut rev = self.settings_rev.load(Ordering::Acquire);
         let mut filters = [
-            kind.has_left_stick()
-                .then(|| DriftFilter::with_learned(settings.filter, &learned.left)),
-            kind.has_right_stick()
-                .then(|| DriftFilter::with_learned(settings.filter, &learned.right)),
+            DriftFilter::with_learned(settings.filter, &learned.left),
+            DriftFilter::with_learned(settings.filter, &learned.right),
         ];
         let dev = Arc::new(Device {
             uid: self.next_uid.fetch_add(1, Ordering::Relaxed),
             info,
             live: Mutex::new(Live {
-                buttons: Buttons::default(),
-                battery: 0,
-                charging: false,
+                pad: PadState::default(),
+                battery: None,
+                link: Link::Unknown,
                 rate: 0.0,
                 last_seen: self.now(),
-                sticks: [
-                    kind.has_left_stick().then(StickLive::new),
-                    kind.has_right_stick().then(StickLive::new),
-                ],
+                sticks: [StickLive::new(), StickLive::new()],
             }),
             assignment: Mutex::new(None),
             commands: Mutex::new(Vec::new()),
@@ -677,19 +678,34 @@ impl Hub {
         self.wake.notify_all();
 
         let mut last_frame = self.now();
-        let mut period = 1.0 / 66.0;
+        let mut period = DEMO_PERIOD.as_secs_f64();
         let mut published = self.now();
-        let mut player: Option<usize> = None;
         let mut neutral = true;
 
         while !self.stopping() && !dev.stop.load(Ordering::Relaxed) {
-            let frame = match source.poll() {
+            let polled = source.poll();
+            let now_rev = self.settings_rev.load(Ordering::Acquire);
+            if now_rev != rev {
+                rev = now_rev;
+                settings = self.settings();
+                for f in filters.iter_mut() {
+                    f.set_settings(settings.filter);
+                }
+            }
+            let assignment = lock(&dev.assignment).clone();
+            let shake = assignment
+                .as_ref()
+                .filter(|_| settings.rumble)
+                .map_or(Rumble::default(), |a| a.slot.rumble());
+            source.rumble(shake);
+
+            let frame = match polled {
                 Poll::Frame(frame) => frame,
                 Poll::Gone => break,
                 Poll::Idle => {
                     if !neutral && self.now() - last_frame > STALE_AFTER {
-                        if let Some(a) = lock(&dev.assignment).clone() {
-                            a.slot.update(a.role.seat(), Part::default());
+                        if let Some(a) = &assignment {
+                            a.slot.submit(PadState::default());
                         }
                         neutral = true;
                     }
@@ -703,70 +719,49 @@ impl Hub {
             }
             last_frame = t;
 
-            let now_rev = self.settings_rev.load(Ordering::Acquire);
-            if now_rev != rev {
-                rev = now_rev;
-                settings = self.settings();
-                for f in filters.iter_mut().flatten() {
-                    f.set_settings(settings.filter);
-                }
-            }
             let commands = std::mem::take(&mut *lock(&dev.commands));
             for command in commands {
                 match command {
                     Command::Calibrate(i) => {
-                        if let Some(f) = filters.get_mut(i).and_then(Option::as_mut) {
+                        if let Some(f) = filters.get_mut(i) {
                             f.calibrate();
                         }
                     }
                     Command::Forget => {
-                        for f in filters.iter_mut().flatten() {
+                        for f in filters.iter_mut() {
                             f.forget();
                         }
                     }
                 }
             }
 
-            let raws = [frame.left, frame.right];
+            let raws = frame.pad.sticks();
             let mut outs = [V2::ZERO; 2];
             let mut outcomes = [None; 2];
             for i in 0..2 {
-                if let (Some(f), Some(raw)) = (filters[i].as_mut(), raws[i]) {
-                    outs[i] = f.process(raw, t);
-                    outcomes[i] = f.take_calibration_outcome();
-                }
+                outs[i] = filters[i].process(raws[i], t);
+                outcomes[i] = filters[i].take_calibration_outcome();
             }
 
-            let assignment = lock(&dev.assignment).clone();
             if let Some(a) = &assignment {
-                let part = vpad::map(
-                    a.role,
-                    frame.buttons,
-                    outs[0],
-                    outs[1],
-                    settings.nintendo_layout,
-                );
-                a.slot.update(a.role.seat(), part);
+                a.slot.submit(if settings.filter.enabled {
+                    frame.pad.with_sticks(outs)
+                } else {
+                    frame.pad
+                });
                 neutral = false;
-                if player != Some(a.index) {
-                    player = Some(a.index);
-                    source.set_player(a.index);
-                }
             }
 
             {
                 let mut live = lock(&dev.live);
-                live.buttons = frame.buttons;
+                live.pad = frame.pad;
                 live.battery = frame.battery;
-                live.charging = frame.charging;
+                live.link = frame.link;
                 live.rate = (1.0 / period) as f32;
                 live.last_seen = t;
                 for i in 0..2 {
-                    let (Some(f), Some(stick)) = (filters[i].as_ref(), live.sticks[i].as_mut())
-                    else {
-                        continue;
-                    };
-                    let view = f.view();
+                    let view = filters[i].view();
+                    let stick = &mut live.sticks[i];
                     if stick.trace.len() >= TRACE_LEN {
                         stick.trace.pop_front();
                     }
@@ -789,8 +784,9 @@ impl Hub {
         }
 
         if let Some(a) = lock(&dev.assignment).take() {
-            a.slot.update(a.role.seat(), Part::default());
+            a.slot.submit(PadState::default());
         }
+        source.rumble(Rumble::default());
         source.close();
         self.publish(&dev, &filters);
         {
@@ -801,19 +797,13 @@ impl Hub {
         self.wake.notify_all();
     }
 
-    fn publish(&self, dev: &Device, filters: &[Option<DriftFilter>; 2]) {
+    fn publish(&self, dev: &Device, filters: &[DriftFilter; 2]) {
         if dev.info.simulated {
             return;
         }
         let learned = LearnedDevice {
-            left: filters[0]
-                .as_ref()
-                .map(DriftFilter::learned)
-                .unwrap_or_default(),
-            right: filters[1]
-                .as_ref()
-                .map(DriftFilter::learned)
-                .unwrap_or_default(),
+            left: filters[0].learned(),
+            right: filters[1].learned(),
         };
         let mut st = lock(&self.state);
         if st.learned.get(&dev.info.key) != Some(&learned) {
@@ -829,6 +819,11 @@ impl Hub {
         let mut shield_checked: Option<Instant> = None;
         let mut scanned: Option<Instant> = None;
         let mut driver_checked = Instant::now();
+        let mut cramped: Option<Instant> = None;
+        let mut was_blocked = false;
+        let mut layout: Vec<u64> = Vec::new();
+        let mut settled = Instant::now();
+        let mut probed: Option<Instant> = None;
         let mut demo_running = false;
         lock(&self.state).driver = driver.status();
 
@@ -862,13 +857,13 @@ impl Hub {
                 }
             }
 
-            let (devices, settings, wants_demo, mut reassign, dirty) = {
+            let (devices, wants_demo, mut reassign, dirty) = {
                 let mut st = lock(&self.state);
                 let reassign = std::mem::take(&mut st.reassign);
-                (st.devices.clone(), st.settings, st.demo, reassign, st.dirty)
+                (st.devices.clone(), st.demo, reassign, st.dirty)
             };
 
-            let changed = reassign;
+            let mut changed = reassign;
             let real = devices.iter().any(|d| !d.info.simulated);
             if wants_demo && real {
                 lock(&self.state).demo = false;
@@ -896,12 +891,20 @@ impl Hub {
                 }
             }
 
-            if reassign {
-                self.assign(&devices, settings.merge_pair, &mut driver);
+            if cramped.is_some_and(|at| at.elapsed() >= ROOM_RETRY) {
+                reassign = true;
             }
+            if reassign {
+                cramped = self.assign(&devices, &mut driver).then(Instant::now);
+            }
+            let (blocked, crowded) = seating(&devices);
+            changed |= blocked != was_blocked;
+            was_blocked = blocked;
             {
                 let mut st = lock(&self.state);
                 st.driver = driver.status();
+                st.crowded = crowded;
+                st.cramped = cramped.is_some();
             }
             let patience = match shield {
                 Shield::Silent | Shield::Denied | Shield::Inverted => SHIELD_RETRY,
@@ -909,7 +912,38 @@ impl Hub {
             };
             if recheck || changed || shield_checked.is_none_or(|at| at.elapsed() >= patience) {
                 shield_checked = Some(Instant::now());
-                shield = self.shield(&mut hider, &devices);
+                shield = self.shield(&mut hider, real, blocked);
+            }
+            let masked = real && !blocked && matches!(shield, Shield::Active(n) if n > 0);
+            let seats: Vec<u64> = if masked {
+                ranked(&devices).iter().map(|d| d.uid).collect()
+            } else {
+                Vec::new()
+            };
+            for dev in ranked(&devices).into_iter().filter(|_| masked) {
+                if let Some(a) = lock(&dev.assignment).as_ref() {
+                    a.slot.seat(a.index);
+                }
+            }
+            if seats != layout {
+                layout = seats;
+                settled = Instant::now();
+                probed = None;
+                let mut st = lock(&self.state);
+                st.sight = Sight::Unknown;
+                st.sight_epoch += 1;
+            }
+            if masked && settled.elapsed() >= PROBE_SETTLE {
+                let mut st = lock(&self.state);
+                let stale =
+                    st.sight != Sight::Clear && probed.is_none_or(|at| at.elapsed() >= PROBE_RETRY);
+                if stale && !st.probing {
+                    st.probing = true;
+                    probed = Some(Instant::now());
+                    let (pads, epoch) = (layout.len(), st.sight_epoch);
+                    drop(st);
+                    self.spawn("sonde", move |hub| hub.look(pads, epoch));
+                }
             }
             if dirty.is_some_and(|since| since.elapsed() >= SAVE_DELAY) {
                 self.save();
@@ -927,11 +961,20 @@ impl Hub {
         }
     }
 
-    fn shield(&self, hider: &mut Option<Hider<HidHideCli>>, devices: &[Arc<Device>]) -> Shield {
+    fn look(&self, pads: usize, epoch: u64) {
+        let seen = platform::probe(&self.staging);
+        let mut st = lock(&self.state);
+        st.probing = false;
+        if let (Some(seen), true) = (seen, st.sight_epoch == epoch) {
+            st.sight = judge(seen, pads);
+        }
+    }
+
+    fn shield(&self, hider: &mut Option<Hider<HidHideCli>>, real: bool, blocked: bool) -> Shield {
         if !self.supported.load(Ordering::Relaxed) {
             return Shield::Unavailable;
         }
-        let (enabled, mut ledger, installed) = {
+        let (wanted, mut ledger, installed) = {
             let st = lock(&self.state);
             if matches!(st.setup[Tool::HidHide.index()], Job::Running(_)) {
                 return st.shield;
@@ -942,6 +985,7 @@ impl Hub {
                 st.hidhide_installed,
             )
         };
+        let enabled = wanted && !blocked;
         let before = ledger.clone();
         let cli = platform::hidhide_cli();
         let due = installed.is_some_and(|at| !restarted_since(at));
@@ -950,16 +994,16 @@ impl Hub {
         } else {
             installed
         };
-        let present: Vec<String> = devices
-            .iter()
-            .filter(|d| !d.info.simulated)
-            .filter_map(|d| d.info.instance.clone())
-            .collect();
+        let present = if enabled && real && cli.is_some() && !due {
+            platform::originals()
+        } else {
+            Vec::new()
+        };
         let shield = hide::guard(
             hider,
             cli.map(|path| move || Hider::new(HidHideCli(path), platform::executable())),
             enabled,
-            due,
+            due && wanted,
             &mut ledger,
             &present,
         );
@@ -974,131 +1018,91 @@ impl Hub {
             st.hidhide_installed = pending;
             st.dirty.get_or_insert_with(Instant::now);
         }
-        let installing = matches!(
-            st.setup[Tool::HidHide.index()],
-            Job::Running(_) | Job::Done { .. }
-        );
-        if shield == Shield::Absent && st.settings.hide_originals && !installing {
-            st.settings.hide_originals = false;
-            st.dirty.get_or_insert_with(Instant::now);
-            drop(st);
-            self.settings_rev.fetch_add(1, Ordering::Release);
-        }
         shield
     }
 
-    fn assign(&self, devices: &[Arc<Device>], merge: bool, driver: &mut Driver) {
-        let mut old: HashMap<u64, Arc<PadSlot>> = HashMap::new();
-        for dev in devices {
-            if let Some(a) = lock(&dev.assignment).as_ref() {
-                old.insert(dev.uid, a.slot.clone());
-            }
-        }
-        let by_uid = |uid: u64| devices.iter().find(|d| d.uid == uid);
-        let mut taken: Vec<Arc<PadSlot>> = Vec::new();
-        let mut assigned: Vec<u64> = Vec::new();
-
-        for simulated in [false, true] {
-            let list: Vec<(u64, Kind)> = devices
-                .iter()
-                .filter(|d| d.info.simulated == simulated)
-                .map(|d| (d.uid, d.info.kind))
-                .collect();
-            for (index, group) in plan(&list, merge || simulated).into_iter().enumerate() {
-                let reused = group
-                    .iter()
-                    .filter_map(|(uid, _)| old.get(uid))
-                    .find(|slot| !taken.iter().any(|t| Arc::ptr_eq(t, slot)))
-                    .cloned();
-                let slot = reused.unwrap_or_else(|| Arc::new(PadSlot::new()));
-                taken.push(slot.clone());
-                let unchanged = group.iter().all(|(uid, role)| {
-                    by_uid(*uid).is_some_and(|d| {
-                        lock(&d.assignment)
-                            .as_ref()
-                            .is_some_and(|a| a.role == *role && Arc::ptr_eq(&a.slot, &slot))
-                    })
-                });
-                if !unchanged {
-                    slot.reset();
-                }
-                if !simulated && !slot.plugged() && driver.status() == DriverStatus::Ready {
-                    match driver.plug() {
-                        Ok(target) => slot.attach(target),
-                        Err(reason) => driver.invalidate(reason),
-                    }
-                }
-                for (uid, role) in group {
-                    if let Some(dev) = by_uid(uid) {
-                        *lock(&dev.assignment) = Some(Assignment {
-                            role,
-                            index,
-                            slot: slot.clone(),
-                        });
-                        assigned.push(uid);
-                    }
-                }
-            }
-        }
-        for dev in devices {
-            if !assigned.contains(&dev.uid) {
+    fn assign(&self, devices: &[Arc<Device>], driver: &mut Driver) -> bool {
+        let mut cramped = false;
+        let existing = |dev: &Device| lock(&dev.assignment).as_ref().map(|a| a.slot.clone());
+        for (index, dev) in ranked(devices).into_iter().enumerate() {
+            if index >= MAX_PADS {
                 *lock(&dev.assignment) = None;
+                continue;
             }
+            let slot = existing(dev).unwrap_or_else(|| Arc::new(PadSlot::new()));
+            if !slot.plugged() && driver.status() == DriverStatus::Ready {
+                match driver.plug() {
+                    Ok(target) => slot.attach(target),
+                    Err(PlugError::NoRoom) => cramped = true,
+                    Err(PlugError::Driver(reason)) => driver.invalidate(reason),
+                }
+            }
+            *lock(&dev.assignment) = Some(Assignment { index, slot });
         }
+        let simulated = devices.iter().filter(|d| d.info.simulated);
+        for (index, dev) in simulated.enumerate() {
+            let slot = existing(dev).unwrap_or_else(|| Arc::new(PadSlot::new()));
+            *lock(&dev.assignment) = Some(Assignment { index, slot });
+        }
+        cramped
     }
 
     fn start_demo(self: &Arc<Self>) {
-        for kind in [Kind::JoyConL, Kind::JoyConR] {
-            self.spawn("demo", move |hub| {
-                let grab = Arc::new(Mutex::new(None));
-                let mut source = DemoSource::new(kind, grab.clone());
-                let info = DeviceInfo {
-                    kind,
-                    key: String::new(),
-                    instance: None,
-                    wired: false,
-                    simulated: true,
-                    body: kind.default_body(),
-                    buttons: [0x1E, 0x1E, 0x1E],
-                };
-                hub.run_device_with(info, &mut source, grab);
-            });
-        }
+        self.spawn("demo", move |hub| {
+            let grab: Grab = Arc::new(Mutex::new(None));
+            let mut source = DemoSource::new(grab.clone());
+            let info = DeviceInfo {
+                key: String::new(),
+                port: 0,
+                simulated: true,
+            };
+            hub.run_device_with(info, &mut source, grab);
+        });
     }
 }
 
+fn ranked(devices: &[Arc<Device>]) -> Vec<&Arc<Device>> {
+    let mut real: Vec<&Arc<Device>> = devices.iter().filter(|d| !d.info.simulated).collect();
+    real.sort_by_key(|d| (d.info.port, d.uid));
+    real
+}
+
+fn seating(devices: &[Arc<Device>]) -> (bool, bool) {
+    let real = ranked(devices);
+    let crowded = real.len() > MAX_PADS;
+    let unserved = real.iter().any(|dev| {
+        !lock(&dev.assignment)
+            .as_ref()
+            .is_some_and(|a| a.slot.plugged())
+    });
+    (crowded || unserved, crowded)
+}
+
 struct DemoSource {
-    kind: Kind,
-    stick: SimStick,
-    player: SimPlayer,
-    grab: Arc<Mutex<Option<V2>>>,
-    grabbed: bool,
+    sticks: [SimStick; 2],
+    players: [SimPlayer; 2],
+    grab: Grab,
+    grabbed: Option<usize>,
     t: f64,
     next: Instant,
 }
 
 impl DemoSource {
-    fn new(kind: Kind, grab: Arc<Mutex<Option<V2>>>) -> Self {
-        let left = kind == Kind::JoyConL;
-        let mut stick = SimStick::new(if left { 11 } else { 23 });
-        if left {
-            stick.drift = V2::new(-0.13, 0.05);
-            stick.noise = 0.0012;
-        } else {
-            stick.drift = V2::new(0.06, -0.17);
-            stick.noise = 0.006;
-            stick.wander = 0.002;
-        }
-        let mut player = SimPlayer::new(if left { 5 } else { 9 });
-        if !left {
-            player.pause(2.1);
-        }
+    fn new(grab: Grab) -> Self {
+        let mut left = SimStick::new(11);
+        left.drift = V2::new(-0.13, 0.05);
+        left.noise = 0.0012;
+        let mut right = SimStick::new(23);
+        right.drift = V2::new(0.06, -0.17);
+        right.noise = 0.006;
+        right.wander = 0.002;
+        let mut players = [SimPlayer::new(5), SimPlayer::new(9)];
+        players[1].pause(2.1);
         Self {
-            kind,
-            stick,
-            player,
+            sticks: [left, right],
+            players,
             grab,
-            grabbed: false,
+            grabbed: None,
             t: 0.0,
             next: Instant::now(),
         }
@@ -1117,27 +1121,54 @@ impl Source for DemoSource {
         let dt = DEMO_PERIOD.as_secs_f32();
         self.t += dt as f64;
 
-        match *lock(&self.grab) {
-            Some(target) => {
-                self.stick.hold(target, 70.0);
-                self.grabbed = true;
+        let grab = *lock(&self.grab);
+        let mut raw = [V2::ZERO; 2];
+        for (i, raw) in raw.iter_mut().enumerate() {
+            match grab {
+                Some((stick, target)) if stick == i => {
+                    self.sticks[i].hold(target, 70.0);
+                    self.grabbed = Some(i);
+                }
+                _ if self.grabbed == Some(i) => {
+                    self.grabbed = None;
+                    self.sticks[i].let_go();
+                    self.players[i].pause(self.t + DEMO_PAUSE);
+                }
+                _ => self.players[i].drive(&mut self.sticks[i], self.t, dt),
             }
-            None if self.grabbed => {
-                self.grabbed = false;
-                self.stick.let_go();
-                self.player.pause(self.t + DEMO_PAUSE);
-            }
-            None => self.player.drive(&mut self.stick, self.t, dt),
+            *raw = self.sticks[i].step(dt);
         }
-        let raw = self.stick.step(dt);
-        let left = self.kind == Kind::JoyConL;
         Poll::Frame(Frame {
-            buttons: Buttons::default(),
-            left: left.then_some(raw),
-            right: (!left).then_some(raw),
-            battery: 4,
-            charging: false,
+            pad: demo_keys(self.t).with_sticks(raw),
+            battery: Some(3),
+            link: Link::Wireless,
         })
+    }
+}
+
+fn demo_keys(t: f64) -> PadState {
+    const TAPS: [u16; 8] = [
+        xb::A,
+        xb::X,
+        xb::RB,
+        xb::B,
+        xb::UP,
+        xb::Y,
+        xb::LB,
+        xb::RIGHT,
+    ];
+    let beat = t / DEMO_BEAT;
+    let tapped = beat.fract() < 0.22;
+    let squeeze = |shift: f64| ((t * 0.8 + shift).sin().max(0.0).powi(4) * 255.0) as u8;
+    PadState {
+        buttons: if tapped {
+            TAPS[beat as usize % TAPS.len()]
+        } else {
+            0
+        },
+        lt: squeeze(2.6),
+        rt: squeeze(0.0),
+        ..PadState::default()
     }
 }
 
@@ -1204,7 +1235,6 @@ mod tests {
                 }
             );
         }
-        hub.edit_settings(|s| s.hide_originals = true);
         hub.install(Tool::HidHide);
         assert_eq!(
             settled(&hub, Tool::HidHide),
@@ -1213,10 +1243,11 @@ mod tests {
                 attempts: 1
             }
         );
-        assert!(!hub.settings().hide_originals);
+        assert!(hub.settings().hide_originals);
         assert_eq!(backend.launches.load(Ordering::Relaxed), 0);
         assert!(!hub.staging.join(Tool::ViGEmBus.package().file).exists());
 
+        hub.edit_settings(|s| s.hide_originals = false);
         hub.set_hide(true);
         assert!(!hub.settings().hide_originals);
         let mut snap = Snapshot::default();
@@ -1317,7 +1348,6 @@ mod tests {
         let (backend, script) = Scripted::new();
         let hub = Hub::start_with(Config::default(), None, backend);
         let begin = |hub: &Arc<Hub>| {
-            hub.edit_settings(|s| s.hide_originals = true);
             hub.install_from(Tool::HidHide, &FIRST);
             assert!(reaches(hub, Tool::HidHide, Step::Consent));
         };
@@ -1333,7 +1363,7 @@ mod tests {
             }
         );
         assert_eq!(marker(&hub), None);
-        assert!(!hub.settings().hide_originals);
+        assert!(hub.settings().hide_originals);
 
         begin(&hub);
         script.send(Ok(1603)).unwrap();
@@ -1356,7 +1386,6 @@ mod tests {
             }
         );
         assert!(marker(&hub).is_some());
-        assert!(!hub.settings().hide_originals);
 
         begin(&hub);
         script.send(Ok(0)).unwrap();
@@ -1384,38 +1413,205 @@ mod tests {
     }
 
     #[test]
-    fn pairs_joycons_and_keeps_leftovers_solo() {
-        let devices = [
-            (1, Kind::JoyConR),
-            (2, Kind::JoyConL),
-            (3, Kind::Pro),
-            (4, Kind::JoyConL),
-        ];
-        let merged = plan(&devices, true);
-        assert_eq!(
-            merged,
-            vec![
-                vec![(2, Role::PairLeft), (1, Role::PairRight)],
-                vec![(3, Role::Pro)],
-                vec![(4, Role::SoloLeft)],
-            ]
-        );
-        let split = plan(&devices, false);
-        assert_eq!(
-            split,
-            vec![
-                vec![(1, Role::SoloRight)],
-                vec![(2, Role::SoloLeft)],
-                vec![(3, Role::Pro)],
-                vec![(4, Role::SoloLeft)],
-            ]
-        );
-        let many: Vec<(u64, Kind)> = (1..=6).map(|u| (u, Kind::Pro)).collect();
-        assert_eq!(plan(&many, true).len(), MAX_PADS);
+    fn what_games_see_is_judged_against_the_corrected_pads() {
+        assert_eq!(judge(0b0001, 1), Sight::Clear);
+        assert_eq!(judge(0b0011, 2), Sight::Clear);
+        assert_eq!(judge(0b0011, 1), Sight::Leaking);
+        assert_eq!(judge(0b0111, 2), Sight::Leaking);
+        assert_eq!(judge(0b0010, 1), Sight::Shifted);
+        assert_eq!(judge(0b0101, 2), Sight::Shifted);
+        assert_eq!(judge(0b0000, 1), Sight::Blind);
+        assert_eq!(judge(0b0001, 2), Sight::Blind);
+        assert_eq!(judge(0b1111, 4), Sight::Clear);
+        assert_eq!(judge(0xF1, 1), Sight::Clear);
+    }
+
+    struct Recorder {
+        seen: Arc<Mutex<Vec<PadState>>>,
+        shake: Rumble,
+        fail: bool,
+    }
+
+    impl VirtualPad for Recorder {
+        fn submit(&mut self, state: &PadState) -> Result<(), String> {
+            if self.fail {
+                return Err("débranchée".into());
+            }
+            lock(&self.seen).push(*state);
+            Ok(())
+        }
+
+        fn rumble(&self) -> Rumble {
+            self.shake
+        }
     }
 
     #[test]
-    fn demo_pair_runs_through_the_whole_pipeline() {
+    fn a_slot_forwards_changes_once_and_reports_a_lost_pad() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let slot = PadSlot::new();
+        let held = PadState {
+            buttons: xb::A,
+            ..PadState::default()
+        };
+        slot.submit(held);
+        assert!(!slot.plugged());
+        assert_eq!(slot.rumble(), Rumble::default());
+        let shake = Rumble {
+            large: 200,
+            small: 15,
+        };
+        slot.attach(Box::new(Recorder {
+            seen: seen.clone(),
+            shake,
+            fail: false,
+        }));
+        assert!(slot.plugged());
+        assert_eq!(slot.rumble(), shake);
+        slot.submit(held);
+        slot.submit(held);
+        slot.submit(PadState::default());
+        assert_eq!(*lock(&seen), [held, PadState::default()]);
+        assert_eq!(slot.take_failure(), None);
+
+        slot.attach(Box::new(Recorder {
+            seen: seen.clone(),
+            shake,
+            fail: true,
+        }));
+        slot.submit(held);
+        assert!(!slot.plugged());
+        assert_eq!(slot.take_failure().as_deref(), Some("débranchée"));
+        assert_eq!(slot.take_failure(), None);
+    }
+
+    struct Script {
+        frames: VecDeque<PadState>,
+        shakes: Arc<Mutex<Vec<Rumble>>>,
+        closed: Arc<AtomicBool>,
+    }
+
+    impl Source for Script {
+        fn poll(&mut self) -> Poll {
+            thread::sleep(Duration::from_millis(2));
+            match self.frames.pop_front() {
+                Some(pad) => Poll::Frame(Frame {
+                    pad,
+                    battery: Some(2),
+                    link: Link::Wireless,
+                }),
+                None => Poll::Gone,
+            }
+        }
+
+        fn rumble(&mut self, rumble: Rumble) {
+            let mut shakes = lock(&self.shakes);
+            if shakes.last() != Some(&rumble) {
+                shakes.push(rumble);
+            }
+        }
+
+        fn close(&mut self) {
+            self.closed.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn rested(hub: &Hub) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if lock(&hub.state).devices.is_empty() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        false
+    }
+
+    #[test]
+    fn a_real_pad_keeps_its_buttons_and_loses_only_its_drift() {
+        let hub = Hub::start(Config::default(), None);
+        let resting = PadState {
+            lx: 4200,
+            ly: -1500,
+            rx: -3000,
+            ry: 900,
+            ..PadState::default()
+        };
+        let pressed = PadState {
+            buttons: xb::A | xb::LB,
+            lt: 255,
+            rt: 40,
+            ..resting
+        };
+        let mut frames: VecDeque<PadState> = (0..400).map(|_| resting).collect();
+        frames.extend((0..40).map(|_| pressed));
+        let shakes = Arc::new(Mutex::new(Vec::new()));
+        let closed = Arc::new(AtomicBool::new(false));
+        let source = Script {
+            frames,
+            shakes: shakes.clone(),
+            closed: closed.clone(),
+        };
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let shake = Rumble {
+            large: 90,
+            small: 255,
+        };
+        let pad = Recorder {
+            seen: seen.clone(),
+            shake,
+            fail: false,
+        };
+        let worker = hub.clone();
+        let runner = thread::spawn(move || {
+            let info = DeviceInfo {
+                key: "essai".into(),
+                port: 0,
+                simulated: false,
+            };
+            worker.run_device(info, Box::new(source));
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let attached = loop {
+            let devices = lock(&hub.state).devices.clone();
+            let slot = devices
+                .first()
+                .and_then(|dev| lock(&dev.assignment).as_ref().map(|a| a.slot.clone()));
+            if let Some(slot) = slot {
+                slot.attach(Box::new(pad));
+                break true;
+            }
+            if Instant::now() > deadline {
+                break false;
+            }
+            thread::sleep(Duration::from_millis(1));
+        };
+        assert!(attached, "la manette n'a jamais reçu de place");
+        runner.join().unwrap();
+        assert!(rested(&hub));
+        assert!(closed.load(Ordering::Relaxed));
+
+        let seen = lock(&seen).clone();
+        let last_press = seen.iter().rfind(|s| s.buttons != 0).copied().unwrap();
+        assert_eq!(last_press.buttons, pressed.buttons);
+        assert_eq!((last_press.lt, last_press.rt), (255, 40));
+        assert_eq!(
+            (last_press.lx, last_press.ly, last_press.rx, last_press.ry),
+            (0, 0, 0, 0),
+            "la dérive au repos doit disparaître"
+        );
+        assert_eq!(seen.last(), Some(&PadState::default()));
+        let shakes = lock(&shakes).clone();
+        assert!(shakes.contains(&shake), "{shakes:?}");
+        assert_eq!(shakes.last(), Some(&Rumble::default()));
+        assert!(lock(&hub.state).learned.contains_key("essai"));
+
+        hub.edit_settings(|s| s.rumble = false);
+        hub.shutdown();
+    }
+
+    #[test]
+    fn the_demo_pad_runs_through_the_whole_pipeline() {
         let hub = Hub::start(Config::default(), None);
         hub.set_demo(true);
         let mut snap = Snapshot::default();
@@ -1426,49 +1622,38 @@ mod tests {
             hub.snapshot(&mut snap);
             for dev in &snap.devices {
                 for (i, stick) in dev.sticks.iter().enumerate() {
-                    if let Some(stick) = stick {
-                        if stick.view.state == StickState::Released
-                            && stick.view.center.len() > 0.05
-                        {
-                            released[i] = true;
-                        }
+                    if stick.view.state == StickState::Released && stick.view.center.len() > 0.05 {
+                        released[i] = true;
                     }
                 }
             }
         }
         assert!(snap.demo);
-        assert_eq!(snap.devices.len(), 2);
+        assert_eq!(snap.devices.len(), 1);
         assert!(
             released[0] && released[1],
             "les deux sticks doivent apprendre leur repos"
         );
-        for dev in &snap.devices {
-            assert!(dev.info.simulated);
-            assert!(!dev.pad_live);
-            assert!(dev.rate > 40.0 && dev.rate < 90.0, "cadence {}", dev.rate);
-            assert!(matches!(dev.role, Some(Role::PairLeft | Role::PairRight)));
-        }
+        let dev = &snap.devices[0];
+        assert!(dev.info.simulated);
+        assert!(!dev.pad_live);
+        assert_eq!(dev.index, Some(0));
+        assert!(dev.rate > 80.0 && dev.rate < 170.0, "cadence {}", dev.rate);
+        assert_eq!((dev.battery, dev.link), (Some(3), Link::Wireless));
+        assert_eq!(snap.sight, Sight::Unknown);
+        assert!(!snap.crowded);
 
-        let left = snap
-            .devices
-            .iter()
-            .find(|d| d.info.kind == Kind::JoyConL)
-            .unwrap()
-            .uid;
-        hub.grab(left, Some(V2::new(0.8, 0.0)));
+        let uid = dev.uid;
+        hub.grab(uid, Some((0, V2::new(0.8, 0.0))));
         thread::sleep(Duration::from_millis(400));
         hub.snapshot(&mut snap);
-        let stick = snap.devices.iter().find(|d| d.uid == left).unwrap().sticks[0]
-            .as_ref()
-            .unwrap();
+        let stick = &snap.devices[0].sticks[0];
         assert_eq!(stick.view.state, StickState::Active);
         assert!(stick.view.out.x > 0.6, "sortie {:?}", stick.view.out);
-        hub.grab(left, None);
+        hub.grab(uid, None);
         thread::sleep(Duration::from_millis(500));
         hub.snapshot(&mut snap);
-        let stick = snap.devices.iter().find(|d| d.uid == left).unwrap().sticks[0]
-            .as_ref()
-            .unwrap();
+        let stick = &snap.devices[0].sticks[0];
         assert_eq!(stick.view.state, StickState::Released);
         assert_eq!(stick.view.out, V2::ZERO);
 

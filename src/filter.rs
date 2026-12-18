@@ -2,13 +2,14 @@ use serde::{Deserialize, Serialize};
 use std::ops::{Add, AddAssign, Mul, Sub};
 
 pub const MAX_CLUSTERS: usize = 4;
-const HISTORY: usize = 48;
-const SNAP_LOOKBACK: f32 = 0.12;
-const SNAP_FALL: f32 = 0.040;
+const HISTORY: usize = 128;
+const SNAP_LOOKBACK: f64 = 0.12;
+const SNAP_FALL: f64 = 0.040;
 const SNAP_TRAVEL: f32 = 0.12;
-const SETTLE_FALL: f32 = 0.045;
+const SETTLE_FALL: f64 = 0.045;
 const SETTLE_TIMEOUT: f64 = 0.30;
 const REBOUND_TIME: f64 = 0.07;
+const REBOUND_LOOKBACK: f64 = 0.35;
 const REBOUND_MAX: f32 = 0.6;
 const WANDER_RATE: f32 = 0.06;
 const WANDER_TAU: f32 = 0.4;
@@ -896,8 +897,18 @@ impl DriftFilter {
         }
     }
 
+    fn recent(&self, window: f64) -> usize {
+        if self.hist_len == 0 {
+            return 0;
+        }
+        let now = self.past(0).0;
+        (1..self.hist_len)
+            .find(|&back| now - self.past(back).0 >= window)
+            .unwrap_or(self.hist_len)
+    }
+
     fn snapped_to(&self, at: V2) -> bool {
-        let span = ((SNAP_LOOKBACK / self.dt).ceil() as usize).min(self.hist_len);
+        let span = self.recent(SNAP_LOOKBACK);
         let far = (0..span)
             .map(|back| self.past(back).1.dist(at))
             .fold(0.0f32, f32::max);
@@ -914,7 +925,7 @@ impl DriftFilter {
             .rev()
             .find(|&back| (self.past(back).1 - at).dot(from) <= low)
             .unwrap_or(0);
-        (top - landed) as f32 * self.dt <= SNAP_FALL
+        self.past(landed).0 - self.past(top).0 <= SNAP_FALL
     }
 
     fn snapping_in(&self, reach: f32) -> Option<f32> {
@@ -923,8 +934,10 @@ impl DriftFilter {
         }
         let offset = self.past(0).1 - self.center;
         let now = offset.len();
-        let span = ((SETTLE_FALL / self.dt).round() as usize).clamp(1, self.hist_len - 1);
-        (1..=span)
+        let span = self
+            .recent(SETTLE_FALL + 0.5 * self.dt as f64)
+            .clamp(2, self.hist_len);
+        (1..span)
             .map(|back| self.past(back).1 - self.center)
             .filter(|from| {
                 let r = from.len();
@@ -942,7 +955,7 @@ impl DriftFilter {
     }
 
     fn observe_rebound(&mut self, q: V2) {
-        let span = ((0.35 / self.dt) as usize).min(self.hist_len);
+        let span = self.recent(REBOUND_LOOKBACK);
         let (top, far) = (0..span)
             .map(|back| (back, self.past(back).1.dist(q)))
             .fold((0, 0.0f32), |best, x| if x.1 > best.1 { x } else { best });

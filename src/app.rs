@@ -1,16 +1,15 @@
 use crate::filter::{CalibrationOutcome, Profile, StickState, V2};
 use crate::gauge;
 use crate::hide::Shield;
-use crate::hub::{DeviceSnapshot, Hub, Snapshot, StickSnapshot};
-use crate::joycon::{Buttons, Kind};
+use crate::hub::{DeviceSnapshot, Hub, Link, Sight, Snapshot, StickSnapshot};
 use crate::platform;
 use crate::setup::{Failure, Job, Step, Tool};
 use crate::theme::{self, Weight};
-use crate::vpad::DriverStatus;
+use crate::vpad::{xb, DriverStatus, PadState};
 use crate::widgets::{self, Tone};
 use eframe::egui::{
-    self, pos2, text::LayoutJob, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, Id,
-    Painter, Pos2, Rect, Sense, Stroke, StrokeKind, Ui,
+    self, pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, Id, Painter, Pos2, Rect, Sense,
+    Shape, Stroke, StrokeKind, Ui,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,8 +18,13 @@ const TRAVEL: f32 = 76.0;
 const DESIGN: egui::Vec2 = vec2(1120.0, 640.0);
 const CONSOLE_MAX: egui::Vec2 = vec2(1240.0, 720.0);
 const NOTICE_TIME: f64 = 4.0;
-const IDLE_KEY: f32 = 0.2;
 const ROW: f32 = 46.0;
+const KEY: f32 = 13.0;
+const SPREAD: f32 = 30.0;
+const PILL: f32 = 22.0;
+const UPPER: f32 = 156.0;
+const LOWER: f32 = 294.0;
+const TEXT_TOP: f32 = 420.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Side {
@@ -36,64 +40,46 @@ impl Side {
         }
     }
 
-    fn name(self) -> &'static str {
+    fn label(self) -> &'static str {
         match self {
-            Side::Left => "gauche",
-            Side::Right => "droit",
+            Side::Left => "Stick gauche",
+            Side::Right => "Stick droit",
+        }
+    }
+
+    fn accent(self) -> Color32 {
+        match self {
+            Side::Left => theme::BLUE,
+            Side::Right => theme::RED,
+        }
+    }
+
+    fn inward(self) -> f32 {
+        match self {
+            Side::Left => 1.0,
+            Side::Right => -1.0,
+        }
+    }
+
+    fn gauge_drop(self) -> f32 {
+        match self {
+            Side::Left => UPPER,
+            Side::Right => LOWER,
         }
     }
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-struct Slots {
-    left: Option<usize>,
-    right: Option<usize>,
-}
-
-impl Slots {
-    fn get(&self, side: Side) -> Option<usize> {
-        match side {
-            Side::Left => self.left,
-            Side::Right => self.right,
-        }
-    }
-}
-
-fn views(devices: &[DeviceSnapshot]) -> Vec<Slots> {
-    let of = |kind: Kind| {
-        devices
-            .iter()
-            .enumerate()
-            .filter(move |(_, d)| d.info.kind == kind)
-            .map(|(i, _)| i)
-    };
-    let lefts: Vec<usize> = of(Kind::JoyConL).collect();
-    let rights: Vec<usize> = of(Kind::JoyConR).collect();
-    let mut views: Vec<Slots> = (0..lefts.len().max(rights.len()))
-        .map(|i| Slots {
-            left: lefts.get(i).copied(),
-            right: rights.get(i).copied(),
-        })
-        .collect();
-    views.extend(of(Kind::Pro).map(|i| Slots {
-        left: Some(i),
-        right: Some(i),
-    }));
-    views.sort_by_key(|v| {
-        v.left
-            .into_iter()
-            .chain(v.right)
-            .map(|i| devices[i].uid)
-            .min()
-    });
-    views
+fn order(devices: &[DeviceSnapshot]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..devices.len()).collect();
+    order.sort_by_key(|&i| (devices[i].info.port, devices[i].uid));
+    order
 }
 
 pub struct EnJoyconApp {
     hub: Arc<Hub>,
     snap: Snapshot,
     view: usize,
-    grabbing: Option<u64>,
+    grabbing: Option<(u64, usize)>,
 }
 
 impl EnJoyconApp {
@@ -116,9 +102,9 @@ impl eframe::App for EnJoyconApp {
         let full = ui.max_rect();
         ui.painter().rect_filled(full, 0.0, theme::BACKDROP);
 
-        let views = views(&self.snap.devices);
-        self.view = self.view.min(views.len().saturating_sub(1));
-        let slots = views.get(self.view).copied().unwrap_or_default();
+        let order = order(&self.snap.devices);
+        self.view = self.view.min(order.len().saturating_sub(1));
+        let device = order.get(self.view).map(|&i| &self.snap.devices[i]);
 
         let zoom = ui.ctx().zoom_factor();
         let native = full.size() * zoom;
@@ -144,28 +130,33 @@ impl eframe::App for EnJoyconApp {
             pos2(right.left() - 3.0, console.bottom()),
         );
 
-        let mut slab_at = |side: Side, rect: Rect| {
-            slab(
-                ui,
-                rect,
-                side,
-                slots.get(side).map(|i| &self.snap.devices[i]),
-                &self.snap,
-                &self.hub,
-                &mut self.grabbing,
-            );
-        };
-        slab_at(Side::Left, left);
+        slab(
+            ui,
+            left,
+            Side::Left,
+            device,
+            &self.snap,
+            &self.hub,
+            &mut self.grabbing,
+        );
         let picked = screen_panel(
             ui,
             screen,
             &self.snap,
-            slots,
+            device,
             &self.hub,
             self.view,
-            views.len(),
+            order.len(),
         );
-        slab_at(Side::Right, right);
+        slab(
+            ui,
+            right,
+            Side::Right,
+            device,
+            &self.snap,
+            &self.hub,
+            &mut self.grabbing,
+        );
         if let Some(picked) = picked {
             self.view = picked;
         }
@@ -215,79 +206,136 @@ fn edge(rect: Rect, side: Side) -> (f32, Align2) {
     }
 }
 
-fn empty_slab(painter: &Painter, rect: Rect, side: Side, pairing_hint: bool) {
-    painter.rect_stroke(
-        rect,
-        slab_corners(side),
-        Stroke::new(1.5, theme::LINE),
-        StrokeKind::Inside,
-    );
-    let center = pos2(rect.center().x, rect.top() + 156.0);
-    painter.circle_stroke(
+fn empty_slab(painter: &Painter, rect: Rect, side: Side) {
+    let ghost = Stroke::new(1.5, theme::LINE);
+    painter.rect_stroke(rect, slab_corners(side), ghost, StrokeKind::Inside);
+    let center = pos2(rect.center().x, rect.top() + side.gauge_drop());
+    painter.circle_stroke(center, gauge::well_radius(TRAVEL), ghost);
+    painter.text(
         center,
-        gauge::well_radius(TRAVEL),
-        Stroke::new(1.5, theme::LINE),
-    );
-    let title = painter.text(
-        pos2(rect.center().x, rect.top() + 280.0),
-        Align2::CENTER_TOP,
-        format!("Joy-Con {} absent", side.name()),
+        Align2::CENTER_CENTER,
+        side.label(),
         theme::font(Weight::Heavy, theme::LABEL),
-        theme::PAPER,
-    );
-    let hint = if pairing_hint {
-        "Maintenez son bouton de synchro jusqu'à voir défiler les lumières, puis ajoutez-le dans le Bluetooth de Windows."
-    } else {
-        "Il apparaîtra ici dès qu'il sera connecté."
-    };
-    let mut job = LayoutJob::simple(
-        hint.to_owned(),
-        theme::font(Weight::Medium, theme::CAPTION),
-        theme::MUTE,
-        rect.width() - 52.0,
-    );
-    job.halign = Align::Center;
-    painter.galley(
-        pos2(rect.center().x, title.bottom() + 8.0),
-        painter.layout_job(job),
         theme::MUTE,
     );
 }
 
-fn cluster(painter: &Painter, center: Pos2, key: Color32, pressed: [bool; 4]) {
-    let offsets = [
-        vec2(0.0, -30.0),
-        vec2(30.0, 0.0),
-        vec2(0.0, 30.0),
-        vec2(-30.0, 0.0),
+fn key(painter: &Painter, center: Pos2, radius: f32, lit: Color32, down: bool) {
+    if down {
+        painter.circle_filled(center, radius, theme::INK);
+        painter.circle_filled(center, radius - 2.0, lit);
+    } else {
+        painter.circle_filled(center, radius, theme::INK);
+    }
+}
+
+fn faces(painter: &Painter, center: Pos2, pad: &PadState) {
+    let keys = [
+        ("Y", vec2(0.0, -SPREAD), theme::WARN, xb::Y),
+        ("B", vec2(SPREAD, 0.0), theme::RED, xb::B),
+        ("A", vec2(0.0, SPREAD), theme::GREEN, xb::A),
+        ("X", vec2(-SPREAD, 0.0), theme::BLUE, xb::X),
     ];
-    for (offset, down) in offsets.into_iter().zip(pressed) {
-        painter.circle_filled(
-            center + offset,
-            13.0,
-            if down {
-                key
-            } else {
-                theme::alpha(key, IDLE_KEY)
-            },
+    for (letter, offset, colour, mask) in keys {
+        let at = center + offset;
+        let down = pad.has(mask);
+        key(painter, at, KEY, colour, down);
+        painter.text(
+            at,
+            Align2::CENTER_CENTER,
+            letter,
+            theme::font(Weight::Heavy, theme::CAPTION),
+            if down { theme::INK } else { colour },
         );
     }
 }
 
-fn glyph(painter: &Painter, center: Pos2, key: Color32, body: Color32, plus: bool, down: bool) {
-    painter.circle_filled(
-        center,
-        11.0,
-        if down {
-            key
-        } else {
-            theme::alpha(key, IDLE_KEY)
-        },
+fn cross(painter: &Painter, center: Pos2, pad: &PadState, accent: Color32) {
+    let (reach, half) = (40.0, 13.0);
+    for size in [vec2(2.0 * half, 2.0 * reach), vec2(2.0 * reach, 2.0 * half)] {
+        painter.rect_filled(Rect::from_center_size(center, size), 6.0, theme::INK);
+    }
+    let arms = [
+        (vec2(0.0, -1.0), xb::UP),
+        (vec2(1.0, 0.0), xb::RIGHT),
+        (vec2(0.0, 1.0), xb::DOWN),
+        (vec2(-1.0, 0.0), xb::LEFT),
+    ];
+    for (dir, mask) in arms {
+        let across = vec2(-dir.y, dir.x) * 6.0;
+        let base = center + dir * 23.0;
+        painter.add(Shape::convex_polygon(
+            vec![center + dir * 32.0, base + across, base - across],
+            if pad.has(mask) { accent } else { theme::LINE },
+            Stroke::NONE,
+        ));
+    }
+}
+
+fn pill(painter: &Painter, rect: Rect, label: &str, fill: Option<Rect>, accent: Color32) {
+    let radius = rect.height() / 2.0;
+    painter.rect_filled(rect, radius, theme::INK);
+    if let Some(fill) = fill {
+        painter
+            .with_clip_rect(fill)
+            .rect_filled(rect.shrink(2.0), radius - 2.0, accent);
+    }
+    let covered = fill.is_some_and(|fill| fill.contains(rect.center()));
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        theme::font(Weight::Heavy, theme::CAPTION),
+        if covered { theme::INK } else { theme::PAPER },
     );
-    let stroke = Stroke::new(2.5, if down { body } else { key });
-    painter.line_segment([center - vec2(5.0, 0.0), center + vec2(5.0, 0.0)], stroke);
-    if plus {
-        painter.line_segment([center - vec2(0.0, 5.0), center + vec2(0.0, 5.0)], stroke);
+}
+
+fn shoulders(painter: &Painter, rect: Rect, side: Side, pad: &PadState) {
+    let (bumper, trigger, held, pull) = match side {
+        Side::Left => ("LB", "LT", pad.has(xb::LB), pad.lt),
+        Side::Right => ("RB", "RT", pad.has(xb::RB), pad.rt),
+    };
+    let top = rect.top() + 22.0;
+    let outer = match side {
+        Side::Left => rect.left() + 28.0,
+        Side::Right => rect.right() - 28.0,
+    };
+    let span = |from: f32, width: f32| {
+        let (a, b) = (
+            outer + side.inward() * from,
+            outer + side.inward() * (from + width),
+        );
+        Rect::from_min_max(pos2(a.min(b), top), pos2(a.max(b), top + PILL))
+    };
+    let well = span(0.0, 64.0);
+    let level = pull as f32 / 255.0 * well.width();
+    let pulled = (pull > 0).then(|| match side {
+        Side::Left => Rect::from_min_max(well.min, pos2(well.left() + level, well.bottom())),
+        Side::Right => Rect::from_min_max(pos2(well.right() - level, well.top()), well.max),
+    });
+    pill(painter, well, trigger, pulled, side.accent());
+    let bar = span(72.0, 48.0);
+    pill(painter, bar, bumper, held.then_some(bar), side.accent());
+}
+
+fn menu(painter: &Painter, center: Pos2, side: Side, down: bool) {
+    key(painter, center, PILL / 2.0, side.accent(), down);
+    let ink = if down { theme::INK } else { theme::PAPER };
+    let stroke = Stroke::new(1.5, ink);
+    match side {
+        Side::Left => {
+            let sheet = vec2(7.0, 6.0);
+            let back = Rect::from_min_size(center + vec2(-5.0, -4.5), sheet);
+            let front = Rect::from_min_size(center + vec2(-2.0, -1.5), sheet);
+            painter.rect_stroke(back, 1.0, stroke, StrokeKind::Middle);
+            painter.rect_filled(front, 1.0, if down { side.accent() } else { theme::INK });
+            painter.rect_stroke(front, 1.0, stroke, StrokeKind::Middle);
+        }
+        Side::Right => {
+            for y in [-4.0, 0.0, 4.0] {
+                painter.line_segment([center + vec2(-5.0, y), center + vec2(5.0, y)], stroke);
+            }
+        }
     }
 }
 
@@ -305,6 +353,25 @@ fn state_word(stick: &StickSnapshot, enabled: bool) -> &'static str {
     }
 }
 
+fn link_word(dev: &DeviceSnapshot) -> &'static str {
+    match (dev.info.simulated, dev.link, dev.battery) {
+        (true, _, _) => "Simulée",
+        (_, Link::Wireless, Some(0)) => "Sans fil, pile faible",
+        (_, Link::Wireless, _) => "Sans fil",
+        (_, Link::Wired, _) => "Filaire",
+        (_, Link::Unknown, _) => "Connectée",
+    }
+}
+
+fn output_word(dev: &DeviceSnapshot, several: bool) -> String {
+    match (dev.info.simulated, dev.pad_live, dev.index) {
+        (true, _, _) => "Aucune sortie vers les jeux".into(),
+        (false, true, Some(i)) if several => format!("Manette corrigée {}", i + 1),
+        (false, true, Some(_)) => "Manette corrigée branchée".into(),
+        _ => "Sortie inactive".into(),
+    }
+}
+
 fn slab(
     ui: &Ui,
     rect: Rect,
@@ -312,107 +379,69 @@ fn slab(
     device: Option<&DeviceSnapshot>,
     snap: &Snapshot,
     hub: &Hub,
-    grabbing: &mut Option<u64>,
+    grabbing: &mut Option<(u64, usize)>,
 ) {
     let painter = ui.painter();
-    let stick = device.and_then(|d| d.sticks[side.index()].as_ref().map(|s| (d, s)));
-    let Some((dev, stick)) = stick else {
-        empty_slab(
-            painter,
-            rect,
-            side,
-            snap.devices.is_empty() && snap.supported,
-        );
+    let Some(dev) = device else {
+        empty_slab(painter, rect, side);
         return;
     };
-    let body = theme::rgb(dev.info.body);
-    let ink = theme::ink_on(body);
-    let accent = theme::accent_in_well(body);
-    painter.rect_filled(rect, slab_corners(side), body);
-    if theme::contrast(body, theme::BACKDROP) < 1.35 {
-        painter.rect_stroke(
-            rect,
-            slab_corners(side),
-            Stroke::new(1.5, theme::LINE),
-            StrokeKind::Inside,
-        );
-    }
+    let stick = &dev.sticks[side.index()];
+    let accent = side.accent();
+    let ink = theme::INK;
+    painter.rect_filled(rect, slab_corners(side), theme::SHELL);
 
     let cx = rect.center().x;
-    let b = dev.buttons;
-    let (gauge_y, cluster_y, glyph_x, faces, stick_click) = match side {
-        Side::Left => (
-            rect.top() + 156.0,
-            rect.top() + 326.0,
-            rect.right() - 38.0,
-            [
-                b.has(Buttons::UP),
-                b.has(Buttons::RIGHT),
-                b.has(Buttons::DOWN),
-                b.has(Buttons::LEFT),
-            ],
-            b.has(Buttons::STICK_L),
-        ),
-        Side::Right => (
-            rect.top() + 294.0,
-            rect.top() + 124.0,
-            rect.left() + 38.0,
-            [
-                b.has(Buttons::X),
-                b.has(Buttons::A),
-                b.has(Buttons::B),
-                b.has(Buttons::Y),
-            ],
-            b.has(Buttons::STICK_R),
-        ),
+    let pad = &dev.pad;
+    shoulders(painter, rect, side, pad);
+    let inner = match side {
+        Side::Left => rect.right() - 38.0,
+        Side::Right => rect.left() + 38.0,
     };
-    let glyph_down = match side {
-        Side::Left => b.has(Buttons::MINUS),
-        Side::Right => b.has(Buttons::PLUS),
+    let (pressed, clicked) = match side {
+        Side::Left => (pad.has(xb::BACK), pad.has(xb::LS)),
+        Side::Right => (pad.has(xb::START), pad.has(xb::RS)),
     };
-    let keys = theme::rgb(dev.info.buttons);
-    let key = if theme::contrast(keys, body) >= 2.0 {
-        keys
-    } else {
-        ink
-    };
-    glyph(
+    menu(
         painter,
-        pos2(glyph_x, rect.top() + 40.0),
-        key,
-        body,
-        side == Side::Right,
-        glyph_down,
+        pos2(inner, rect.top() + 22.0 + PILL / 2.0),
+        side,
+        pressed,
     );
-    cluster(painter, pos2(cx, cluster_y), key, faces);
+    match side {
+        Side::Left => cross(painter, pos2(cx, rect.top() + 326.0), pad, accent),
+        Side::Right => faces(painter, pos2(cx, rect.top() + 124.0), pad),
+    }
 
-    let center = pos2(cx, gauge_y);
+    let center = pos2(cx, rect.top() + side.gauge_drop());
     gauge::gauge(
         painter,
         center,
         TRAVEL,
         stick,
         accent,
-        stick_click,
+        clicked,
         snap.settings.filter.enabled,
         snap.now,
     );
     if dev.info.simulated {
+        let held = (dev.uid, side.index());
         let reach = gauge::well_radius(TRAVEL);
         let area = Rect::from_center_size(center, vec2(2.0 * reach, 2.0 * reach));
-        let response = ui.interact(area, Id::unique(("grab", dev.uid)), Sense::DRAG);
+        let response = ui.interact(area, Id::unique(("grab", held)), Sense::DRAG);
         if response.is_pointer_button_down_on() {
             ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
             if let Some(p) = response.interact_pointer_pos() {
                 let v = (p - center) / TRAVEL;
-                hub.grab(dev.uid, Some(V2::new(v.x, -v.y).clamp_len(1.0)));
-                *grabbing = Some(dev.uid);
+                let target = V2::new(v.x, -v.y).clamp_len(1.0);
+                hub.grab(dev.uid, Some((side.index(), target)));
+                *grabbing = Some(held);
             }
         } else {
             if response.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::Grab);
             }
-            if *grabbing == Some(dev.uid) {
+            if *grabbing == Some(held) {
                 hub.grab(dev.uid, None);
                 *grabbing = None;
             }
@@ -420,7 +449,7 @@ fn slab(
     }
 
     let (x, align) = edge(rect, side);
-    let top = rect.top() + 420.0;
+    let top = rect.top() + TEXT_TOP;
     painter.text(
         pos2(x, top),
         align,
@@ -460,56 +489,52 @@ fn slab(
         };
         painter.galley(pos2(gx, line), galley, ink);
     } else {
-        let link = if dev.info.simulated {
-            "Simulé".to_owned()
-        } else {
-            format!(
-                "{} {:.0} Hz",
-                if dev.info.wired { "USB" } else { "Bluetooth" },
-                dev.rate
-            )
-        };
-        let pad = if stick.view.glitchy {
-            "Faux contacts filtrés".to_owned()
-        } else if stick.view.smoothing {
-            "Stick bruité, lissage actif".to_owned()
-        } else {
-            match (dev.info.simulated, dev.pad_live, dev.pad) {
-                (true, _, _) => "Aucune sortie vers les jeux".to_owned(),
-                (false, true, Some(i)) => format!("Manette virtuelle {}", i + 1),
-                _ => "Sortie inactive".to_owned(),
+        match side {
+            Side::Left => {
+                let mut text_x = x;
+                if let Some(level) = dev.battery {
+                    for i in 0..3u8 {
+                        painter.rect_filled(
+                            Rect::from_min_size(
+                                pos2(x + i as f32 * 8.0, line + 4.0),
+                                vec2(5.0, 11.0),
+                            ),
+                            1.5,
+                            if i < level {
+                                ink
+                            } else {
+                                theme::alpha(ink, 0.25)
+                            },
+                        );
+                    }
+                    text_x += 30.0;
+                }
+                painter.text(
+                    pos2(text_x, line),
+                    align,
+                    link_word(dev),
+                    caption.clone(),
+                    ink,
+                );
             }
-        };
-        let bars = 4.0 * 5.0 + 3.0 * 3.0;
-        let dir = match side {
-            Side::Left => 1.0,
-            Side::Right => -1.0,
-        };
-        let start = match side {
-            Side::Left => x,
-            Side::Right => x - bars,
-        };
-        for i in 0..4u8 {
-            let bx = start + i as f32 * 8.0;
-            painter.rect_filled(
-                Rect::from_min_size(pos2(bx, line + 4.0), vec2(5.0, 11.0)),
-                1.5,
-                if i < dev.battery {
-                    ink
-                } else {
-                    theme::alpha(ink, 0.25)
-                },
-            );
+            Side::Right => {
+                painter.text(
+                    pos2(x, line),
+                    align,
+                    output_word(dev, snap.devices.len() > 1),
+                    caption.clone(),
+                    ink,
+                );
+            }
         }
-        let charge = if dev.charging { ", en charge" } else { "" };
-        painter.text(
-            pos2(x + dir * (bars + 9.0), line),
-            align,
-            format!("{link}{charge}"),
-            caption.clone(),
-            ink,
-        );
-        painter.text(pos2(x, line + 20.0), align, pad, caption, ink);
+        let condition = if stick.view.glitchy {
+            "Faux contacts filtrés"
+        } else if stick.view.smoothing {
+            "Stick bruité, lissage actif"
+        } else {
+            ""
+        };
+        painter.text(pos2(x, line + 20.0), align, condition, caption, ink);
     }
 
     let label = "Recentrer";
@@ -524,17 +549,49 @@ fn slab(
         button,
         Id::unique(("recentrer", dev.uid, side.index())),
         label,
-        Tone { fg: ink, bg: body },
+        Tone {
+            fg: ink,
+            bg: theme::SHELL,
+        },
         false,
     ) {
         hub.calibrate(dev.uid, side.index());
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mood {
+    Plain,
+    Good,
+    Alert,
+}
+
 struct Status {
     text: String,
-    alert: bool,
+    mood: Mood,
     action: Option<(&'static str, Action, bool)>,
+}
+
+impl Status {
+    fn plain(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            mood: Mood::Plain,
+            action: None,
+        }
+    }
+
+    fn alert(text: impl Into<String>) -> Self {
+        Self {
+            mood: Mood::Alert,
+            ..Self::plain(text)
+        }
+    }
+
+    fn with(mut self, label: &'static str, action: Action) -> Self {
+        self.action = Some((label, action, true));
+        self
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -542,6 +599,7 @@ enum Action {
     StartDemo,
     StopDemo,
     Install(Tool),
+    InstallBoth,
     OpenPage(Tool),
 }
 
@@ -555,141 +613,203 @@ fn share(received: u64, total: Option<u64>) -> String {
     }
 }
 
-fn driver_failure(failure: Failure) -> String {
-    match failure {
-        Failure::Network => {
-            "Téléchargement du pilote impossible. Vérifiez la connexion internet, puis réessayez."
-                .into()
+fn name(tool: Tool) -> &'static str {
+    match tool {
+        Tool::ViGEmBus => "ViGEmBus",
+        Tool::HidHide => "HidHide",
+    }
+}
+
+fn narrate(tool: Tool, step: Step) -> String {
+    let name = name(tool);
+    match step {
+        Step::Downloading { received, total } => {
+            format!("Téléchargement de {name}{}.", share(received, total))
         }
+        Step::Verifying => "Vérification du fichier téléchargé.".into(),
+        Step::Consent => {
+            format!("Installation de {name}. Acceptez la demande de Windows pour continuer.")
+        }
+        Step::Installing => format!("Installation de {name} en cours. Encore quelques secondes."),
+    }
+}
+
+fn setup_failure(tool: Tool, failure: Failure) -> String {
+    let name = name(tool);
+    match failure {
+        Failure::Network => format!(
+            "Téléchargement de {name} impossible. Vérifiez la connexion internet, puis réessayez."
+        ),
         Failure::Storage => {
             "Impossible d'enregistrer l'installateur dans le dossier temporaire.".into()
         }
         Failure::Integrity => {
-            "Le fichier reçu ne correspond pas au pilote attendu. Rien n'a été installé.".into()
+            format!("Le fichier reçu n'est pas l'installateur de {name}. Rien n'a été installé.")
         }
         Failure::Refused => {
-            "Installation annulée. Windows a besoin de votre accord pour ajouter le pilote.".into()
+            format!("Installation annulée. Windows a besoin de votre accord pour installer {name}.")
         }
-        Failure::Blocked => "Windows a refusé de lancer l'installateur du pilote.".into(),
-        Failure::Stalled => "L'installateur du pilote ne répond plus.".into(),
-        Failure::Installer(code) => {
-            format!("L'installateur du pilote a échoué (code {code}).")
-        }
+        Failure::Blocked => format!("Windows a refusé de lancer l'installateur de {name}."),
+        Failure::Stalled => format!("L'installateur de {name} ne répond plus."),
+        Failure::Installer(code) => format!("L'installateur de {name} a échoué (code {code})."),
     }
 }
 
-fn driver_setup(job: Job) -> Option<Status> {
-    let tool = Tool::ViGEmBus;
-    let quiet = |text: String, alert: bool| Status {
-        text,
-        alert,
-        action: None,
+fn failed(tool: Tool, failure: Failure, attempts: u8) -> Status {
+    let retry = match failure {
+        Failure::Refused => true,
+        Failure::Network | Failure::Storage | Failure::Integrity => attempts < 2,
+        Failure::Blocked | Failure::Stalled | Failure::Installer(_) => false,
     };
-    match job {
-        Job::Idle => None,
-        Job::Running(Step::Downloading { received, total }) => Some(quiet(
-            format!(
-                "Téléchargement du pilote ViGEmBus{}.",
-                share(received, total)
-            ),
-            false,
-        )),
-        Job::Running(Step::Verifying) => {
-            Some(quiet("Vérification du fichier téléchargé.".into(), false))
+    let status = Status::alert(setup_failure(tool, failure));
+    if retry {
+        status.with("Réessayer", Action::Install(tool))
+    } else {
+        status.with("Ouvrir la page", Action::OpenPage(tool))
+    }
+}
+
+fn running(snap: &Snapshot) -> Option<Status> {
+    let job = |tool: Tool| match snap.setup[tool.index()] {
+        Job::Running(step) => Some((tool, step)),
+        _ => None,
+    };
+    let asking = |(_, step): &(Tool, Step)| matches!(step, Step::Consent | Step::Installing);
+    let jobs = [job(Tool::ViGEmBus), job(Tool::HidHide)];
+    let (tool, step) = jobs
+        .into_iter()
+        .flatten()
+        .find(asking)
+        .or_else(|| jobs.into_iter().flatten().next())?;
+    Some(Status::plain(narrate(tool, step)))
+}
+
+fn driver_trouble(snap: &Snapshot) -> Option<Status> {
+    let hiding = snap.settings.hide_originals;
+    match (&snap.driver, snap.setup[Tool::ViGEmBus.index()]) {
+        (DriverStatus::Ready, _) => None,
+        (DriverStatus::Failed(reason), _) => Some(Status::alert(format!(
+            "Le pilote ViGEmBus ne répond pas ({reason}). Nouvel essai automatique."
+        ))),
+        (DriverStatus::Missing, Job::Failed { failure, attempts }) => {
+            Some(failed(Tool::ViGEmBus, failure, attempts))
         }
-        Job::Running(Step::Consent) => Some(quiet(
-            "Installation du pilote ViGEmBus. Acceptez la demande de Windows pour continuer."
-                .into(),
-            false,
+        (DriverStatus::Missing, Job::Done { restart: true }) => Some(Status::alert(
+            "ViGEmBus est installé. Redémarrez Windows pour l'activer.",
         )),
-        Job::Running(Step::Installing) => Some(quiet(
-            "Installation du pilote ViGEmBus en cours. Encore quelques secondes.".into(),
-            false,
+        (DriverStatus::Missing, Job::Done { restart: false }) => Some(Status::alert(
+            "ViGEmBus est installé, mais Windows ne l'a pas encore démarré. Si cela dure, redémarrez l'ordinateur.",
         )),
-        Job::Failed { failure, attempts } => {
-            let retry = match failure {
-                Failure::Refused => true,
-                Failure::Network | Failure::Storage | Failure::Integrity => attempts < 2,
-                Failure::Blocked | Failure::Stalled | Failure::Installer(_) => false,
-            };
-            Some(Status {
-                text: driver_failure(failure),
-                alert: true,
-                action: Some(if retry {
-                    ("Réessayer", Action::Install(tool), true)
-                } else {
-                    ("Ouvrir la page", Action::OpenPage(tool), true)
-                }),
-            })
+        (DriverStatus::Missing, _) if hiding && snap.shield == Shield::Absent => Some(
+            Status::alert("Deux pilotes manquent pour corriger la manette et cacher l'originale.")
+                .with("Installer les pilotes", Action::InstallBoth),
+        ),
+        (DriverStatus::Missing, _) => Some(
+            Status::alert(
+                "Pilote ViGEmBus introuvable. Sans lui, la correction n'atteint pas vos jeux.",
+            )
+            .with("Installer le pilote", Action::Install(Tool::ViGEmBus)),
+        ),
+    }
+}
+
+fn mask_trouble(snap: &Snapshot) -> Option<Status> {
+    if !snap.settings.hide_originals {
+        return None;
+    }
+    match (snap.shield, snap.setup[Tool::HidHide.index()]) {
+        (Shield::Absent, Job::Failed { failure, attempts }) => {
+            Some(failed(Tool::HidHide, failure, attempts))
         }
-        Job::Done { restart: true } => Some(quiet(
-            "Pilote installé. Redémarrez Windows pour l'activer.".into(),
-            true,
+        (Shield::Absent, Job::Done { .. }) => Some(Status::alert(
+            "HidHide est installé, mais reste introuvable. Redémarrez Windows.",
         )),
-        Job::Done { restart: false } => Some(quiet(
-            "Pilote installé, mais Windows ne l'a pas encore démarré. Si cela dure, redémarrez l'ordinateur."
-                .into(),
-            true,
+        (Shield::Absent, _) => Some(
+            Status::alert("HidHide manque : sans lui, les jeux lisent aussi la manette qui drifte.")
+                .with("Installer HidHide", Action::Install(Tool::HidHide)),
+        ),
+        (Shield::Restart, _) => Some(Status::alert(
+            "HidHide est installé. Redémarrez Windows pour qu'il cache la manette d'origine.",
         )),
+        (Shield::Silent, _) => Some(Status::alert(
+            "HidHide ne répond pas. Fermez sa fenêtre de configuration si elle est ouverte.",
+        )),
+        (Shield::Denied, _) => Some(Status::alert(
+            "HidHide n'a pas accepté EnJoycon. Ajoutez EnJoycon.exe à ses applications autorisées.",
+        )),
+        (Shield::Inverted, _) => Some(Status::alert(
+            "HidHide est en mode inversé. Décochez « Inverse application cloak » dans sa configuration.",
+        )),
+        _ => None,
     }
 }
 
 fn status(snap: &Snapshot) -> Status {
-    let demo = |text: &str| Status {
-        text: text.into(),
-        alert: false,
-        action: Some(("Voir la démo", Action::StartDemo, true)),
-    };
     if snap.demo {
         return Status {
-            text: "Démo : deux Joy-Con simulés qui driftent. Attrapez un stick à la souris, puis lâchez-le.".into(),
-            alert: false,
+            text: "Démo : une manette simulée dont les deux sticks driftent. Attrapez-en un à la souris, puis lâchez-le.".into(),
+            mood: Mood::Plain,
             action: Some(("Quitter la démo", Action::StopDemo, false)),
         };
     }
     if !snap.supported {
-        return demo("Aperçu hors Windows : seule la démo fonctionne ici.");
+        return Status::plain("Aperçu hors Windows : seule la démo fonctionne ici.")
+            .with("Voir la démo", Action::StartDemo);
     }
-    let job = snap.setup[Tool::ViGEmBus.index()];
-    if matches!(job, Job::Running(_)) || snap.driver == DriverStatus::Missing {
-        if let Some(status) = driver_setup(job) {
-            return status;
-        }
+    if let Some(status) = running(snap)
+        .or_else(|| driver_trouble(snap))
+        .or_else(|| mask_trouble(snap))
+    {
+        return status;
     }
-    match &snap.driver {
-        DriverStatus::Missing => Status {
-            text: "Pilote ViGEmBus introuvable. Sans lui, la correction n'atteint pas vos jeux."
-                .into(),
-            alert: true,
-            action: Some(("Installer le pilote", Action::Install(Tool::ViGEmBus), true)),
-        },
-        _ if snap.devices.is_empty() => demo(
-            "Aucune manette détectée. Appairez vos Joy-Con en Bluetooth, ils apparaîtront ici.",
+    let real = || snap.devices.iter().filter(|d| !d.info.simulated);
+    if real().next().is_none() {
+        return Status::plain(
+            "Aucune manette détectée. Branchez une manette Xbox : elle apparaîtra ici.",
+        )
+        .with("Voir la démo", Action::StartDemo);
+    }
+    if snap.crowded {
+        return Status::alert(
+            "EnJoycon corrige deux manettes au maximum. Débranchez les autres pour continuer.",
+        );
+    }
+    if real().any(|d| !d.pad_live) {
+        return if snap.cramped {
+            Status::alert(
+                "Windows n'a plus de place pour la manette corrigée : il en gère quatre. Débranchez-en une.",
+            )
+        } else {
+            Status::plain("Branchement de la manette corrigée.")
+        };
+    }
+    if !snap.settings.hide_originals {
+        return Status::plain(
+            "Manette corrigée branchée, mais l'originale reste visible : les jeux risquent de lire celle qui drifte.",
+        );
+    }
+    match (snap.shield, snap.sight) {
+        (Shield::Active(0), _) => Status::alert(
+            "Manette d'origine introuvable pour le masquage. Débranchez-la, puis rebranchez-la.",
         ),
-        DriverStatus::Ready => {
-            let pads = snap
-                .devices
-                .iter()
-                .filter(|d| d.pad_live)
-                .filter_map(|d| d.pad)
-                .max()
-                .map_or(0, |i| i + 1);
-            let text = if pads > 1 {
-                format!("{pads} manettes virtuelles Xbox 360 branchées. Dans vos jeux, utilisez-les à la place des Joy-Con.")
-            } else {
-                "Manette virtuelle Xbox 360 branchée. Dans vos jeux, utilisez-la à la place des Joy-Con.".into()
-            };
-            Status {
-                text,
-                alert: false,
-                action: None,
-            }
-        }
-        DriverStatus::Failed(reason) => Status {
-            text: format!("Le pilote ViGEmBus ne répond pas ({reason}). Nouvel essai automatique."),
-            alert: true,
+        (Shield::Active(_), Sight::Leaking) => Status::alert(
+            "Les jeux voient encore l'originale. Rebranchez-la sans fermer EnJoycon ; sinon, redémarrez Windows.",
+        ),
+        (Shield::Active(_), Sight::Shifted) => Status::alert(
+            "La manette corrigée n'est pas en première place. Fermez vos jeux, puis rebranchez la manette.",
+        ),
+        (Shield::Active(_), Sight::Blind) => Status::alert(
+            "Les jeux ne voient pas la manette corrigée. Coupez « Masquer l'originale » pour jouer quand même.",
+        ),
+        (Shield::Active(_), Sight::Clear) => Status {
+            text: "Tout est prêt : les jeux ne voient que la manette corrigée. Lancez-les après EnJoycon.".into(),
+            mood: Mood::Good,
             action: None,
         },
+        (Shield::Active(_), Sight::Unknown) => {
+            Status::plain("Manette corrigée branchée, originale masquée. Vérification de ce que voient les jeux.")
+        }
+        _ => Status::plain("Manette corrigée branchée. Masquage de l'originale en cours."),
     }
 }
 
@@ -707,6 +827,8 @@ fn hide_failure(failure: Failure) -> String {
 
 fn hide_hint(snap: &Snapshot) -> (String, bool) {
     let job = snap.setup[Tool::HidHide.index()];
+    let wanted = snap.settings.hide_originals;
+    let real = snap.devices.iter().any(|d| !d.info.simulated);
     let (text, alert) = match (job, snap.shield) {
         (Job::Running(Step::Downloading { received, total }), _) => {
             return (
@@ -722,11 +844,20 @@ fn hide_hint(snap: &Snapshot) -> (String, bool) {
         (Job::Done { .. }, Shield::Absent) => ("Installé, mais introuvable", true),
         (_, Shield::Absent) => ("Installe HidHide en un clic", false),
         (_, Shield::Restart) => ("Redémarrez Windows pour l'activer", true),
-        (_, Shield::Idle) => ("Évite les doublons dans les jeux", false),
+        (_, Shield::Idle) if wanted => ("En attente de la manette corrigée", false),
+        (_, Shield::Idle) => ("Les jeux voient les deux manettes", false),
         (_, Shield::Silent) => ("HidHide ne répond pas", true),
         (_, Shield::Denied) => ("HidHide a refusé EnJoycon", true),
         (_, Shield::Inverted) => ("Mode inversé de HidHide actif", true),
-        (_, Shield::Active(_)) => ("Joy-Con invisibles pour les jeux", false),
+        (_, Shield::Active(0)) if real => ("Manette d'origine introuvable", true),
+        (_, Shield::Active(0)) => ("Prêt à cacher l'originale", false),
+        (_, Shield::Active(_)) => match snap.sight {
+            Sight::Unknown => ("Originale masquée, vérification", false),
+            Sight::Clear => ("Originale invisible pour les jeux", false),
+            Sight::Leaking => ("L'originale reste visible", true),
+            Sight::Shifted => ("Corrigée, mais pas en joueur 1", true),
+            Sight::Blind => ("Manette corrigée invisible", true),
+        },
     };
     (text.to_owned(), alert)
 }
@@ -743,7 +874,7 @@ fn screen_panel(
     ui: &Ui,
     rect: Rect,
     snap: &Snapshot,
-    slots: Slots,
+    device: Option<&DeviceSnapshot>,
     hub: &Arc<Hub>,
     view: usize,
     view_count: usize,
@@ -808,6 +939,10 @@ fn screen_panel(
                 Action::StartDemo => hub.set_demo(true),
                 Action::StopDemo => hub.set_demo(false),
                 Action::Install(tool) => hub.install(tool),
+                Action::InstallBoth => {
+                    hub.install(Tool::ViGEmBus);
+                    hub.install(Tool::HidHide);
+                }
                 Action::OpenPage(tool) => platform::open(tool.package().page),
             }
         }
@@ -815,9 +950,13 @@ fn screen_panel(
     painter.circle_filled(
         pos2(content.left() + 4.0, y + 10.0),
         4.0,
-        if st.alert { theme::WARN } else { theme::PAPER },
+        match st.mood {
+            Mood::Plain => theme::PAPER,
+            Mood::Good => theme::GREEN,
+            Mood::Alert => theme::WARN,
+        },
     );
-    widgets::paragraph(
+    let used = widgets::paragraph(
         painter,
         pos2(content.left() + 18.0, y),
         text_width,
@@ -825,27 +964,20 @@ fn screen_panel(
         theme::font(Weight::Medium, theme::BODY),
         theme::PAPER,
     );
-    y += 56.0;
+    y += (used + 14.0).max(56.0);
 
     let settings_height = 66.0 + 66.0 + 2.0 * ROW + 40.0;
     let settings_top = content.bottom() - settings_height;
     let strip = ((settings_top - 18.0 - y - 8.0) / 2.0).clamp(40.0, 140.0);
     for side in [Side::Left, Side::Right] {
         let area = Rect::from_min_size(pos2(content.left(), y), vec2(content.width(), strip));
-        let stick = slots
-            .get(side)
-            .map(|i| &snap.devices[i])
-            .and_then(|d| d.sticks[side.index()].as_ref().map(|s| (d, s)));
-        match stick {
-            Some((dev, stick)) => gauge::timeline(
+        match device {
+            Some(dev) => gauge::timeline(
                 painter,
                 area,
-                stick,
-                theme::accent_in_well(theme::rgb(dev.info.body)),
-                match side {
-                    Side::Left => "Stick gauche",
-                    Side::Right => "Stick droit",
-                },
+                &dev.sticks[side.index()],
+                side.accent(),
+                side.label(),
                 snap.now,
             ),
             None => {
@@ -858,7 +990,7 @@ fn screen_panel(
                 painter.text(
                     area.center(),
                     Align2::CENTER_CENTER,
-                    format!("Pas de stick {}", side.name()),
+                    side.label(),
                     theme::font(Weight::Medium, theme::CAPTION),
                     theme::MUTE,
                 );
@@ -940,7 +1072,7 @@ fn screen_panel(
 
     let half = content.width() / 2.0;
     let (hide_text, hide_alert) = hide_hint(snap);
-    let toggles: [(&str, &str, &str, bool, bool); 5] = [
+    let toggles: [(&str, &str, &str, bool, bool); 4] = [
         (
             "rebond",
             "Anti-rebond",
@@ -956,22 +1088,15 @@ fn screen_panel(
             false,
         ),
         (
-            "fusion",
-            "Manette unique",
-            "Réunit les Joy-Con gauche et droit",
-            settings.merge_pair,
-            false,
-        ),
-        (
-            "nintendo",
-            "Boutons Nintendo",
-            "A/B et X/Y comme sur la console",
-            settings.nintendo_layout,
+            "vibrations",
+            "Vibrations",
+            "Transmet celles des jeux",
+            settings.rumble,
             false,
         ),
         (
             "masque",
-            "Masquer les Joy-Con",
+            "Masquer l'originale",
             &hide_text,
             settings.hide_originals,
             hide_alert,
@@ -989,8 +1114,7 @@ fn screen_panel(
             match i {
                 0 => hub.edit_settings(|s| s.filter.anti_snapback = !on),
                 1 => hub.edit_settings(|s| s.filter.smoothing = !on),
-                2 => hub.edit_settings(|s| s.merge_pair = !on),
-                3 => hub.edit_settings(|s| s.nintendo_layout = !on),
+                2 => hub.edit_settings(|s| s.rumble = !on),
                 _ => hub.set_hide(!on),
             }
         }
@@ -999,7 +1123,7 @@ fn screen_panel(
 
     let label = "Oublier l'apprentissage";
     let width = widgets::button_width(painter, label);
-    let forget = Rect::from_min_size(pos2(content.left() + half, y + 3.0), vec2(width, 34.0));
+    let forget = Rect::from_min_size(pos2(content.left(), y + 3.0), vec2(width, 34.0));
     if widgets::button(
         ui,
         forget,
@@ -1023,6 +1147,7 @@ fn screen_panel(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hub::DeviceInfo;
 
     const FAILURES: [Failure; 7] = [
         Failure::Network,
@@ -1034,108 +1159,27 @@ mod tests {
         Failure::Installer(u32::MAX),
     ];
 
-    fn windows() -> Snapshot {
-        Snapshot {
-            supported: true,
-            ..Snapshot::default()
-        }
-    }
+    const SHIELDS: [Shield; 9] = [
+        Shield::Unavailable,
+        Shield::Absent,
+        Shield::Idle,
+        Shield::Restart,
+        Shield::Silent,
+        Shield::Denied,
+        Shield::Inverted,
+        Shield::Active(0),
+        Shield::Active(2),
+    ];
 
-    fn action(snap: &Snapshot) -> Option<(&'static str, Action)> {
-        status(snap).action.map(|a| (a.0, a.1))
-    }
+    const SIGHTS: [Sight; 5] = [
+        Sight::Unknown,
+        Sight::Clear,
+        Sight::Leaking,
+        Sight::Shifted,
+        Sight::Blind,
+    ];
 
-    #[test]
-    fn a_missing_driver_is_offered_first() {
-        let snap = windows();
-        assert!(status(&snap).alert);
-        assert_eq!(
-            action(&snap),
-            Some(("Installer le pilote", Action::Install(Tool::ViGEmBus)))
-        );
-    }
-
-    #[test]
-    fn the_driver_install_is_narrated_step_by_step() {
-        let mut snap = windows();
-        let job = Tool::ViGEmBus.index();
-        snap.setup[job] = Job::Running(Step::Downloading {
-            received: 1_050_000,
-            total: Some(4_200_000),
-        });
-        assert_eq!(
-            status(&snap).text,
-            "Téléchargement du pilote ViGEmBus : 25 %."
-        );
-        assert_eq!(action(&snap), None);
-        snap.setup[job] = Job::Running(Step::Downloading {
-            received: 1_300_000,
-            total: None,
-        });
-        assert_eq!(
-            status(&snap).text,
-            "Téléchargement du pilote ViGEmBus : 1,3 Mo."
-        );
-        snap.setup[job] = Job::Running(Step::Downloading {
-            received: 0,
-            total: None,
-        });
-        assert_eq!(status(&snap).text, "Téléchargement du pilote ViGEmBus.");
-        snap.setup[job] = Job::Running(Step::Consent);
-        assert!(status(&snap)
-            .text
-            .contains("Acceptez la demande de Windows"));
-        assert_eq!(action(&snap), None);
-        snap.setup[job] = Job::Running(Step::Installing);
-        assert!(status(&snap).text.contains("en cours"));
-        assert_eq!(action(&snap), None);
-    }
-
-    #[test]
-    fn failures_offer_a_retry_then_the_manual_page() {
-        let mut snap = windows();
-        let job = Tool::ViGEmBus.index();
-        let retry = Some(("Réessayer", Action::Install(Tool::ViGEmBus)));
-        let page = Some(("Ouvrir la page", Action::OpenPage(Tool::ViGEmBus)));
-        let cases = [
-            (Failure::Network, 1, retry),
-            (Failure::Network, 2, page),
-            (Failure::Integrity, 1, retry),
-            (Failure::Refused, 9, retry),
-            (Failure::Blocked, 1, page),
-            (Failure::Installer(1603), 1, page),
-        ];
-        for (failure, attempts, expected) in cases {
-            snap.setup[job] = Job::Failed { failure, attempts };
-            assert!(status(&snap).alert);
-            assert_eq!(action(&snap), expected, "{failure:?}");
-        }
-        assert!(status(&snap).text.contains("1603"));
-        for failure in FAILURES {
-            assert!(driver_failure(failure).chars().count() <= 90);
-        }
-    }
-
-    #[test]
-    fn a_ready_driver_gives_way_to_the_usual_guidance() {
-        let mut snap = windows();
-        snap.driver = DriverStatus::Ready;
-        snap.setup[Tool::ViGEmBus.index()] = Job::Done { restart: false };
-        assert!(!status(&snap).alert);
-        assert_eq!(action(&snap), Some(("Voir la démo", Action::StartDemo)));
-
-        snap.driver = DriverStatus::Missing;
-        assert!(status(&snap).text.starts_with("Pilote installé"));
-        assert_eq!(action(&snap), None);
-
-        snap.supported = false;
-        assert_eq!(action(&snap), Some(("Voir la démo", Action::StartDemo)));
-        snap.demo = true;
-        assert_eq!(action(&snap), Some(("Quitter la démo", Action::StopDemo)));
-    }
-
-    #[test]
-    fn hide_hints_fit_their_cell_in_every_state() {
+    fn jobs() -> Vec<Job> {
         let mut jobs = vec![
             Job::Idle,
             Job::Running(Step::Downloading {
@@ -1162,29 +1206,282 @@ mod tests {
             Job::Running(Step::Consent),
             Job::Running(Step::Installing),
             Job::Done { restart: true },
+            Job::Done { restart: false },
         ];
         jobs.extend(FAILURES.map(|failure| Job::Failed {
             failure,
             attempts: 1,
         }));
-        let shields = [
-            Shield::Unavailable,
-            Shield::Absent,
-            Shield::Idle,
+        jobs
+    }
+
+    fn windows() -> Snapshot {
+        Snapshot {
+            supported: true,
+            ..Snapshot::default()
+        }
+    }
+
+    fn pad(port: u8, live: bool) -> DeviceSnapshot {
+        DeviceSnapshot {
+            uid: port as u64 + 1,
+            info: DeviceInfo {
+                key: format!("essai-{port}"),
+                port,
+                simulated: false,
+            },
+            pad: PadState::default(),
+            battery: None,
+            link: Link::Wired,
+            rate: 250.0,
+            index: live.then_some(port as usize),
+            pad_live: live,
+            last_seen: 0.0,
+            sticks: [StickSnapshot::default(), StickSnapshot::default()],
+        }
+    }
+
+    fn playing() -> Snapshot {
+        let mut snap = windows();
+        snap.driver = DriverStatus::Ready;
+        snap.shield = Shield::Active(2);
+        snap.sight = Sight::Clear;
+        snap.devices.push(pad(0, true));
+        snap
+    }
+
+    fn action(snap: &Snapshot) -> Option<(&'static str, Action)> {
+        status(snap).action.map(|a| (a.0, a.1))
+    }
+
+    #[test]
+    fn both_drivers_are_offered_in_one_click() {
+        let mut snap = windows();
+        snap.shield = Shield::Absent;
+        assert_eq!(status(&snap).mood, Mood::Alert);
+        assert_eq!(
+            action(&snap),
+            Some(("Installer les pilotes", Action::InstallBoth))
+        );
+        snap.shield = Shield::Idle;
+        assert_eq!(
+            action(&snap),
+            Some(("Installer le pilote", Action::Install(Tool::ViGEmBus)))
+        );
+        snap.shield = Shield::Absent;
+        snap.settings.hide_originals = false;
+        assert_eq!(
+            action(&snap),
+            Some(("Installer le pilote", Action::Install(Tool::ViGEmBus)))
+        );
+        snap.settings.hide_originals = true;
+        snap.driver = DriverStatus::Ready;
+        assert_eq!(
+            action(&snap),
+            Some(("Installer HidHide", Action::Install(Tool::HidHide)))
+        );
+    }
+
+    #[test]
+    fn installs_are_narrated_step_by_step() {
+        let mut snap = windows();
+        let bus = Tool::ViGEmBus.index();
+        let cloak = Tool::HidHide.index();
+        snap.setup[bus] = Job::Running(Step::Downloading {
+            received: 1_050_000,
+            total: Some(4_200_000),
+        });
+        assert_eq!(status(&snap).text, "Téléchargement de ViGEmBus : 25 %.");
+        assert_eq!(action(&snap), None);
+        snap.setup[bus] = Job::Running(Step::Downloading {
+            received: 1_300_000,
+            total: None,
+        });
+        assert_eq!(status(&snap).text, "Téléchargement de ViGEmBus : 1,3 Mo.");
+        snap.setup[bus] = Job::Running(Step::Downloading {
+            received: 0,
+            total: None,
+        });
+        assert_eq!(status(&snap).text, "Téléchargement de ViGEmBus.");
+        snap.setup[cloak] = Job::Running(Step::Consent);
+        assert_eq!(
+            status(&snap).text,
+            "Installation de HidHide. Acceptez la demande de Windows pour continuer."
+        );
+        snap.setup[bus] = Job::Running(Step::Installing);
+        assert!(status(&snap).text.starts_with("Installation de ViGEmBus"));
+        assert_eq!(action(&snap), None);
+        snap.setup[bus] = Job::Done { restart: false };
+        snap.driver = DriverStatus::Ready;
+        snap.setup[cloak] = Job::Running(Step::Installing);
+        assert!(status(&snap).text.starts_with("Installation de HidHide"));
+        assert_eq!(status(&snap).mood, Mood::Plain);
+    }
+
+    #[test]
+    fn failures_offer_a_retry_then_the_manual_page() {
+        let mut snap = windows();
+        for tool in [Tool::ViGEmBus, Tool::HidHide] {
+            snap.setup = [Job::Idle; Tool::COUNT];
+            snap.shield = Shield::Absent;
+            snap.driver = match tool {
+                Tool::ViGEmBus => DriverStatus::Missing,
+                Tool::HidHide => DriverStatus::Ready,
+            };
+            let retry = Some(("Réessayer", Action::Install(tool)));
+            let page = Some(("Ouvrir la page", Action::OpenPage(tool)));
+            let cases = [
+                (Failure::Network, 1, retry),
+                (Failure::Network, 2, page),
+                (Failure::Integrity, 1, retry),
+                (Failure::Refused, 9, retry),
+                (Failure::Blocked, 1, page),
+                (Failure::Installer(1603), 1, page),
+            ];
+            for (failure, attempts, expected) in cases {
+                snap.setup[tool.index()] = Job::Failed { failure, attempts };
+                assert_eq!(status(&snap).mood, Mood::Alert);
+                assert_eq!(action(&snap), expected, "{tool:?} {failure:?}");
+            }
+            assert!(status(&snap).text.contains("1603"));
+        }
+    }
+
+    #[test]
+    fn a_ready_driver_gives_way_to_the_usual_guidance() {
+        let mut snap = windows();
+        snap.driver = DriverStatus::Ready;
+        snap.shield = Shield::Active(0);
+        snap.setup[Tool::ViGEmBus.index()] = Job::Done { restart: false };
+        assert_eq!(status(&snap).mood, Mood::Plain);
+        assert_eq!(action(&snap), Some(("Voir la démo", Action::StartDemo)));
+
+        snap.driver = DriverStatus::Missing;
+        assert!(status(&snap).text.starts_with("ViGEmBus est installé"));
+        assert_eq!(action(&snap), None);
+
+        snap.supported = false;
+        assert_eq!(action(&snap), Some(("Voir la démo", Action::StartDemo)));
+        snap.demo = true;
+        assert_eq!(action(&snap), Some(("Quitter la démo", Action::StopDemo)));
+    }
+
+    #[test]
+    fn the_last_line_says_what_games_really_see() {
+        let mut snap = playing();
+        assert_eq!(status(&snap).mood, Mood::Good);
+        assert!(status(&snap).text.starts_with("Tout est prêt"));
+
+        for sight in [Sight::Leaking, Sight::Shifted, Sight::Blind] {
+            snap.sight = sight;
+            assert_eq!(status(&snap).mood, Mood::Alert, "{sight:?}");
+        }
+        snap.sight = Sight::Unknown;
+        assert_eq!(status(&snap).mood, Mood::Plain);
+
+        snap.shield = Shield::Active(0);
+        assert!(status(&snap).text.contains("introuvable"));
+        assert_eq!(status(&snap).mood, Mood::Alert);
+
+        snap = playing();
+        snap.settings.hide_originals = false;
+        snap.shield = Shield::Idle;
+        assert_eq!(status(&snap).mood, Mood::Plain);
+        assert!(status(&snap).text.contains("reste visible"));
+
+        snap = playing();
+        snap.devices[0] = pad(0, false);
+        snap.shield = Shield::Idle;
+        assert!(status(&snap).text.starts_with("Branchement"));
+        snap.cramped = true;
+        assert_eq!(status(&snap).mood, Mood::Alert);
+        snap.crowded = true;
+        assert!(status(&snap).text.contains("deux manettes au maximum"));
+
+        snap = playing();
+        for shield in [
             Shield::Restart,
             Shield::Silent,
             Shield::Denied,
             Shield::Inverted,
-            Shield::Active(2),
+        ] {
+            snap.shield = shield;
+            assert_eq!(status(&snap).mood, Mood::Alert, "{shield:?}");
+            assert_eq!(action(&snap), None);
+        }
+    }
+
+    #[test]
+    fn every_status_fits_its_lines() {
+        let drivers = [
+            DriverStatus::Missing,
+            DriverStatus::Ready,
+            DriverStatus::Failed("Windows n'a pas démarré la manette virtuelle".into()),
         ];
-        for job in jobs {
-            for shield in shields {
-                let mut snap = windows();
-                snap.setup[Tool::HidHide.index()] = job;
-                snap.shield = shield;
-                let (text, _) = hide_hint(&snap);
-                let length = text.chars().count();
-                assert!((1..=34).contains(&length), "{text}");
+        let fleets: [Vec<DeviceSnapshot>; 4] = [
+            vec![],
+            vec![pad(0, true)],
+            vec![pad(0, false)],
+            vec![pad(0, true), pad(1, true)],
+        ];
+        let mut seen = 0;
+        for driver in &drivers {
+            for bus in jobs() {
+                for cloak in jobs() {
+                    for shield in SHIELDS {
+                        for sight in SIGHTS {
+                            for fleet in &fleets {
+                                for flags in 0..8u8 {
+                                    let mut snap = windows();
+                                    snap.driver = driver.clone();
+                                    snap.setup = [bus, cloak];
+                                    snap.shield = shield;
+                                    snap.sight = sight;
+                                    snap.devices = fleet.clone();
+                                    snap.settings.hide_originals = flags & 1 != 0;
+                                    snap.crowded = flags & 2 != 0;
+                                    snap.cramped = flags & 4 != 0;
+                                    let st = status(&snap);
+                                    let length = st.text.chars().count();
+                                    let budget = if st.action.is_some() { 92 } else { 150 };
+                                    assert!((1..=budget).contains(&length), "{}", st.text);
+                                    assert!(st.text.ends_with('.'), "{}", st.text);
+                                    seen += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(seen > 100_000);
+        let mut snap = windows();
+        for demo in [false, true] {
+            snap.demo = demo;
+            snap.supported = !demo;
+            assert!(status(&snap).text.chars().count() <= 110);
+        }
+    }
+
+    #[test]
+    fn hide_hints_fit_their_cell_in_every_state() {
+        for job in jobs() {
+            for shield in SHIELDS {
+                for sight in SIGHTS {
+                    for fleet in [vec![], vec![pad(0, true)]] {
+                        for wanted in [false, true] {
+                            let mut snap = windows();
+                            snap.setup[Tool::HidHide.index()] = job;
+                            snap.shield = shield;
+                            snap.sight = sight;
+                            snap.devices = fleet.clone();
+                            snap.settings.hide_originals = wanted;
+                            let (text, _) = hide_hint(&snap);
+                            let length = text.chars().count();
+                            assert!((1..=34).contains(&length), "{text}");
+                        }
+                    }
+                }
             }
         }
     }
@@ -1217,10 +1514,42 @@ mod tests {
             hide_hint(&snap),
             ("Redémarrez Windows pour l'activer".to_owned(), true)
         );
-        snap.shield = Shield::Active(2);
+        snap = playing();
         assert_eq!(
             hide_hint(&snap),
-            ("Joy-Con invisibles pour les jeux".to_owned(), false)
+            ("Originale invisible pour les jeux".to_owned(), false)
         );
+        snap.sight = Sight::Leaking;
+        assert_eq!(
+            hide_hint(&snap),
+            ("L'originale reste visible".to_owned(), true)
+        );
+        snap.shield = Shield::Active(0);
+        assert_eq!(
+            hide_hint(&snap),
+            ("Manette d'origine introuvable".to_owned(), true)
+        );
+        snap.devices.clear();
+        assert_eq!(
+            hide_hint(&snap),
+            ("Prêt à cacher l'originale".to_owned(), false)
+        );
+    }
+
+    #[test]
+    fn controllers_are_shown_in_port_order() {
+        let fleet = [pad(2, true), pad(0, true), pad(1, false)];
+        assert_eq!(order(&fleet), [1, 2, 0]);
+        assert_eq!(output_word(&fleet[1], true), "Manette corrigée 1");
+        assert_eq!(output_word(&fleet[1], false), "Manette corrigée branchée");
+        assert_eq!(output_word(&fleet[2], true), "Sortie inactive");
+        let mut wireless = pad(0, true);
+        wireless.link = Link::Wireless;
+        wireless.battery = Some(0);
+        assert_eq!(link_word(&wireless), "Sans fil, pile faible");
+        wireless.battery = Some(2);
+        assert_eq!(link_word(&wireless), "Sans fil");
+        wireless.info.simulated = true;
+        assert_eq!(link_word(&wireless), "Simulée");
     }
 }

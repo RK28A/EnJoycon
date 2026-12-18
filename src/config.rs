@@ -7,8 +7,7 @@ use std::path::PathBuf;
 #[serde(default)]
 pub struct Settings {
     pub filter: FilterSettings,
-    pub merge_pair: bool,
-    pub nintendo_layout: bool,
+    pub rumble: bool,
     pub hide_originals: bool,
 }
 
@@ -16,9 +15,8 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             filter: FilterSettings::default(),
-            merge_pair: true,
-            nintendo_layout: false,
-            hide_originals: false,
+            rumble: true,
+            hide_originals: true,
         }
     }
 }

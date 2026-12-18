@@ -12,6 +12,16 @@ struct Row {
     pos: V2,
 }
 
+struct Polled {
+    period: f64,
+    keepalive: f64,
+    chatty: bool,
+    next: f64,
+    fed: f64,
+    latest: Option<V2>,
+    fresh: bool,
+}
+
 struct Rig {
     stick: SimStick,
     filter: DriftFilter,
@@ -23,6 +33,7 @@ struct Rig {
     last_stamp: f64,
     rng: Rng,
     released_at: f64,
+    polled: Option<Polled>,
     log: Vec<Row>,
 }
 
@@ -39,6 +50,7 @@ impl Rig {
             last_stamp: 0.0,
             rng: Rng::new(seed ^ 0xABCD),
             released_at: 0.0,
+            polled: None,
             log: Vec::new(),
         }
     }
@@ -47,20 +59,66 @@ impl Rig {
         Self::new(seed, FilterSettings::default())
     }
 
+    fn xbox(seed: u64, hz: f64, chatty: bool) -> Self {
+        let mut rig = Self::balanced(seed);
+        rig.hz = hz;
+        rig.jitter = 0.0008;
+        rig.stick.counts = 32767.0;
+        rig.polled = Some(Polled {
+            period: 0.004,
+            keepalive: 0.016,
+            chatty,
+            next: 0.0,
+            fed: -1.0,
+            latest: None,
+            fresh: false,
+        });
+        rig
+    }
+
+    fn poll(&mut self, raw: V2) -> V2 {
+        let mut p = self.polled.take().expect("lecture par scrutation");
+        if p.chatty || p.latest != Some(raw) {
+            p.fresh = true;
+        }
+        p.latest = Some(raw);
+        while p.next <= self.t {
+            let at = p.next + self.jitter * self.rng.range(-1.0, 1.0) as f64;
+            let stamp = at.max(self.last_stamp + 0.0001);
+            if p.fresh || stamp - p.fed >= p.keepalive {
+                self.filter.process(raw, stamp);
+                self.last_stamp = stamp;
+                p.fed = stamp;
+                p.fresh = false;
+            }
+            p.next += p.period;
+            if self.burst > 0.0 && (self.rng.uniform() as f64) < 0.25 * self.burst {
+                p.next += self.rng.range(0.02, 0.06) as f64;
+            }
+        }
+        self.polled = Some(p);
+        self.filter.view().out
+    }
+
     fn tick(&mut self) {
         let dt = 1.0 / self.hz;
         let raw = self.stick.step(dt as f32);
         self.t += dt;
-        if self.burst > 0.0
-            && self.t >= self.stall_until
-            && (self.rng.uniform() as f64) < self.burst
-        {
-            self.stall_until = self.t + self.rng.range(0.02, 0.06) as f64;
-        }
-        let arrival = self.t.max(self.stall_until) + self.jitter * self.rng.range(-1.0, 1.0) as f64;
-        let stamp = arrival.max(self.last_stamp + 0.0001);
-        self.last_stamp = stamp;
-        let out = self.filter.process(raw, stamp);
+        let out = if self.polled.is_some() {
+            self.poll(raw)
+        } else {
+            if self.burst > 0.0
+                && self.t >= self.stall_until
+                && (self.rng.uniform() as f64) < self.burst
+            {
+                self.stall_until = self.t + self.rng.range(0.02, 0.06) as f64;
+            }
+            let arrival =
+                self.t.max(self.stall_until) + self.jitter * self.rng.range(-1.0, 1.0) as f64;
+            let stamp = arrival.max(self.last_stamp + 0.0001);
+            self.last_stamp = stamp;
+            self.filter.process(raw, stamp)
+        };
         let held = self.stick.held();
         self.log.push(Row {
             t: self.t,
@@ -544,6 +602,18 @@ fn soak(seed: u64, hz: f64, noise: f32, hysteresis: f32, drift: V2, burst: f64) 
     let mut rig = Rig::balanced(seed);
     rig.hz = hz;
     rig.jitter = 0.002;
+    soak_on(rig, seed, noise, hysteresis, drift, burst)
+}
+
+fn soak_on(
+    mut rig: Rig,
+    seed: u64,
+    noise: f32,
+    hysteresis: f32,
+    drift: V2,
+    burst: f64,
+) -> (f32, f32) {
+    let hz = rig.hz;
     rig.burst = burst;
     rig.stick.drift = drift;
     rig.stick.noise = noise;
@@ -676,4 +746,136 @@ fn a_cut_during_a_still_hold_heals_without_a_phantom() {
     let v = rig.filter.view();
     assert_eq!(v.state, StickState::Released);
     assert!(v.center.dist(rest) < 0.03);
+}
+
+#[test]
+fn polled_pads_keep_rest_silent_and_holds_alive() {
+    let cases = [
+        (
+            41u64,
+            125.0,
+            false,
+            0.0006f32,
+            0.008f32,
+            V2::new(0.15, 0.05),
+            0.0,
+        ),
+        (42, 250.0, false, 0.0006, 0.02, V2::new(-0.2, 0.1), 0.0),
+        (43, 125.0, true, 0.003, 0.015, V2::new(0.0, -0.25), 0.0),
+        (44, 250.0, true, 0.005, 0.02, V2::new(0.1, 0.1), 0.0),
+        (45, 100.0, false, 0.0, 0.008, V2::new(0.12, -0.08), 0.0),
+        (46, 1000.0, false, 0.001, 0.01, V2::new(-0.1, -0.1), 0.0),
+        (47, 125.0, false, 0.0006, 0.008, V2::ZERO, 0.0),
+        (48, 125.0, true, 0.002, 0.012, V2::new(0.18, 0.02), 0.08),
+        (49, 66.7, false, 0.004, 0.02, V2::new(-0.14, 0.09), 0.0),
+    ];
+    for (seed, hz, chatty, noise, hysteresis, drift, burst) in cases {
+        let rig = Rig::xbox(seed, hz, chatty);
+        let (leak, cut) = soak_on(rig, seed, noise, hysteresis, drift, burst);
+        assert!(
+            leak < 0.01,
+            "cas {seed}: fuite au repos {:.2} %",
+            leak * 100.0
+        );
+        assert!(
+            cut < 0.002,
+            "cas {seed}: maintiens coupés {:.2} %",
+            cut * 100.0
+        );
+    }
+}
+
+#[test]
+fn polled_pads_answer_a_flick_at_once() {
+    for (seed, hz, chatty) in [
+        (50u64, 125.0, false),
+        (51, 250.0, true),
+        (52, 1000.0, false),
+    ] {
+        let mut rig = Rig::xbox(seed, hz, chatty);
+        rig.stick.drift = V2::new(0.12, 0.05);
+        rig.warm_up();
+        let rest = rig.filter.view().center;
+        assert_eq!(rig.filter.view().state, StickState::Released, "{hz} Hz");
+        let t0 = rig.t;
+        rig.push(V2::new(-1.0, 0.0), 60.0, 0.3);
+        let rows: Vec<&Row> = rig.since(t0).collect();
+        let moved = rows.iter().position(|r| r.raw.dist(rest) > 0.12).unwrap();
+        let answered = rows.iter().position(|r| r.out.len() > 0.05).unwrap();
+        let slack = (hz * 0.004).ceil() as usize;
+        assert!(
+            answered <= moved + slack,
+            "{hz} Hz: réponse {answered} après mouvement {moved}"
+        );
+        assert!(rows.last().unwrap().out.x < -0.97);
+    }
+}
+
+#[test]
+fn polled_pads_learn_from_the_first_release() {
+    for (seed, hz) in [(53u64, 125.0), (54, 250.0)] {
+        let mut rig = Rig::xbox(seed, hz, false);
+        rig.stick.drift = V2::new(-0.17, 0.11);
+        rig.push(V2::new(0.9, 0.0), 45.0, 0.6);
+        rig.release(1.0);
+        let last = rig.log.last().unwrap();
+        assert_eq!(last.state, StickState::Released, "{hz} Hz");
+        let (leaking, _) = rig.leak(0.6, 0.25);
+        assert_eq!(leaking, 0, "{hz} Hz");
+        let center = rig.filter.view().center;
+        assert!(center.dist(V2::new(-0.17, 0.11)) < 0.03, "{center:?}");
+    }
+}
+
+#[test]
+fn polled_pads_lose_their_snapback() {
+    let run = |hz: f64, anti_snapback: bool| {
+        let mut rig = Rig::xbox(55, hz, false);
+        rig.filter = DriftFilter::new(FilterSettings {
+            anti_snapback,
+            ..FilterSettings::default()
+        });
+        rig.stick.damping = 0.3;
+        rig.stick.drift = V2::new(0.06, 0.0);
+        rig.warm_up();
+        let t0 = rig.t;
+        for _ in 0..6 {
+            rig.push(V2::new(1.0, 0.0), 50.0, 0.25);
+            rig.release(0.6);
+        }
+        rig.since(t0)
+            .filter(|r| !r.held)
+            .map(|r| r.out.x)
+            .fold(0.0f32, f32::min)
+    };
+    for hz in [125.0, 250.0] {
+        let kept = run(hz, true);
+        assert!(kept > -0.02, "{hz} Hz: rebond non filtré: {kept}");
+        assert!(
+            run(hz, false) < -0.05,
+            "le simulateur ne rebondit pas assez"
+        );
+    }
+}
+
+#[test]
+fn polled_pads_keep_a_small_hold() {
+    for (seed, hz, tremor) in [
+        (56u64, 125.0, 0.003f32),
+        (57, 250.0, 0.0015),
+        (58, 125.0, 0.0),
+    ] {
+        let mut rig = Rig::xbox(seed, hz, false);
+        rig.stick.drift = V2::new(0.1, -0.02);
+        rig.stick.tremor = tremor;
+        rig.warm_up();
+        let t0 = rig.t;
+        rig.push(V2::new(0.13, 0.0), 8.0, 3.0);
+        let dropped = rig.since(t0 + 0.8).filter(|r| r.out == V2::ZERO).count();
+        if tremor > 0.0 {
+            assert_eq!(dropped, 0, "{hz} Hz: maintien volontaire coupé");
+        }
+        rig.release(0.8);
+        assert_eq!(rig.filter.view().state, StickState::Released);
+    }
 }

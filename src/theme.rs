@@ -10,6 +10,10 @@ pub const PAPER: Color32 = Color32::from_rgb(0xF2, 0xF2, 0xF2);
 pub const MUTE: Color32 = Color32::from_rgb(0xAC, 0xAC, 0xAC);
 pub const INK: Color32 = Color32::from_rgb(0x1A, 0x1A, 0x1A);
 pub const WARN: Color32 = Color32::from_rgb(0xFF, 0xB3, 0x00);
+pub const BLUE: Color32 = Color32::from_rgb(0x4D, 0x9F, 0xFF);
+pub const RED: Color32 = Color32::from_rgb(0xFF, 0x61, 0x59);
+pub const GREEN: Color32 = Color32::from_rgb(0x3D, 0xD6, 0x8C);
+pub const SHELL: Color32 = Color32::from_rgb(0xF2, 0xF2, 0xF2);
 
 pub const MARGIN: f32 = 16.0;
 pub const SLAB_WIDTH: f32 = 236.0;
@@ -82,44 +86,6 @@ pub fn install(ctx: &egui::Context) {
     ctx.set_visuals(visuals);
 }
 
-pub fn rgb(c: [u8; 3]) -> Color32 {
-    Color32::from_rgb(c[0], c[1], c[2])
-}
-
-fn channel(v: u8) -> f32 {
-    let c = v as f32 / 255.0;
-    if c <= 0.04045 {
-        c / 12.92
-    } else {
-        ((c + 0.055) / 1.055).powf(2.4)
-    }
-}
-
-pub fn luminance(c: Color32) -> f32 {
-    0.2126 * channel(c.r()) + 0.7152 * channel(c.g()) + 0.0722 * channel(c.b())
-}
-
-pub fn contrast(a: Color32, b: Color32) -> f32 {
-    let (la, lb) = (luminance(a), luminance(b));
-    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
-}
-
-pub fn ink_on(surface: Color32) -> Color32 {
-    if contrast(INK, surface) >= contrast(PAPER, surface) {
-        INK
-    } else {
-        PAPER
-    }
-}
-
-pub fn accent_in_well(body: Color32) -> Color32 {
-    if contrast(body, WELL) >= 4.0 {
-        body
-    } else {
-        PAPER
-    }
-}
-
 pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
     let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
     Color32::from_rgb(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()))
@@ -132,4 +98,42 @@ pub fn alpha(c: Color32, a: f32) -> Color32 {
         c.b(),
         (a.clamp(0.0, 1.0) * 255.0).round() as u8,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn channel(v: u8) -> f32 {
+        let c = v as f32 / 255.0;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    fn luminance(c: Color32) -> f32 {
+        0.2126 * channel(c.r()) + 0.7152 * channel(c.g()) + 0.0722 * channel(c.b())
+    }
+
+    fn contrast(a: Color32, b: Color32) -> f32 {
+        let (la, lb) = (luminance(a), luminance(b));
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    #[test]
+    fn every_signal_colour_reads_on_the_dark_surfaces() {
+        for colour in [BLUE, RED, GREEN, WARN, PAPER] {
+            for surface in [WELL, INK, SCREEN] {
+                assert!(
+                    contrast(colour, surface) >= 4.5,
+                    "{colour:?} sur {surface:?} : {}",
+                    contrast(colour, surface)
+                );
+            }
+        }
+        assert!(contrast(INK, SHELL) >= 12.0);
+        assert!(contrast(MUTE, SCREEN) >= 4.5);
+    }
 }

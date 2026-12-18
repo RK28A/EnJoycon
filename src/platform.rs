@@ -7,9 +7,9 @@ use std::time::Duration;
 
 #[cfg(windows)]
 mod imp {
-    use crate::hid::HidScanner;
     use crate::hub::Scanner;
     use crate::setup::{Fault, Launch};
+    use crate::xinput::{self, XInputScanner};
     use std::ffi::c_void;
     use std::fs::File;
     use std::io::{Read, Write};
@@ -20,13 +20,20 @@ mod imp {
     use std::ptr::{null, null_mut};
     use std::thread;
     use std::time::{Duration, Instant};
+    use windows_sys::core::GUID;
     use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
-        CM_Get_Device_Interface_PropertyW, CR_SUCCESS,
+        CM_Get_Child, CM_Get_DevNode_Registry_PropertyW, CM_Get_Device_IDW,
+        CM_Get_Device_Interface_ListW, CM_Get_Device_Interface_List_SizeW,
+        CM_Get_Device_Interface_PropertyW, CM_Get_Parent, CM_Get_Sibling, CM_Locate_DevNodeW,
+        CM_DRP_BASE_CONTAINERID, CM_DRP_CLASSGUID, CM_DRP_HARDWAREID, CM_DRP_SERVICE,
+        CM_GET_DEVICE_INTERFACE_LIST_PRESENT, CM_LOCATE_DEVNODE_NORMAL, CR_BUFFER_SMALL,
+        CR_SUCCESS,
     };
     use windows_sys::Win32::Devices::Properties::{DEVPKEY_Device_InstanceId, DEVPROP_TYPE_STRING};
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_CANCELLED, ERROR_SUCCESS, HWND,
-        LPARAM, LRESULT, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
+        CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_CANCELLED, ERROR_SUCCESS,
+        GENERIC_READ, GENERIC_WRITE, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT,
+        WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
     };
     use windows_sys::Win32::Networking::WinInet::{
         HttpQueryInfoW, InternetCloseHandle, InternetOpenUrlW, InternetOpenW, InternetReadFile,
@@ -36,6 +43,9 @@ mod imp {
         INTERNET_OPEN_TYPE_PRECONFIG, INTERNET_OPTION_CONNECT_TIMEOUT,
         INTERNET_OPTION_RECEIVE_TIMEOUT, INTERNET_OPTION_SEND_TIMEOUT,
     };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
     use windows_sys::Win32::System::Com::{
         CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
     };
@@ -43,8 +53,10 @@ mod imp {
     use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
     use windows_sys::Win32::System::SystemInformation::GetTickCount64;
     use windows_sys::Win32::System::Threading::{
-        CreateMutexW, GetExitCodeProcess, WaitForSingleObject, CREATE_NO_WINDOW,
+        CreateMutexW, GetCurrentProcess, GetExitCodeProcess, TerminateProcess, WaitForSingleObject,
+        CREATE_NO_WINDOW,
     };
+    use windows_sys::Win32::System::IO::DeviceIoControl;
     use windows_sys::Win32::UI::Shell::{
         DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass, ShellExecuteExW, ShellExecuteW,
         SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
@@ -60,6 +72,20 @@ mod imp {
     const CLI_TIMEOUT: Duration = Duration::from_secs(4);
     const CLI_NAME: &str = "HidHideCLI.exe";
     const SESSION_HOOK: usize = 0x454A;
+    const PROBE_TIMEOUT: Duration = Duration::from_secs(6);
+    const PROBE_MARK: u32 = 0x40;
+    const PROBE_PORTS: u32 = 0x0F;
+    const XUSB: GUID = GUID::from_u128(0xEC87F1E3_C13B_4100_B5F7_8B84D54260CB);
+    const XUSB_GET_LED_STATE: u32 = 0x8000_E008;
+    const XUSB_SET_STATE: u32 = 0x8000_A010;
+    const XUSB_LED_ONLY: u8 = 0x01;
+    const HID_CLASS: &str = "{745a17a0-74d3-11d0-b6fe-00a0c90f57da}";
+    const XNA_COMPOSITE: &str = "{d61ca365-5af4-4486-998b-9db4734c6ca3}";
+    const XBOX_COMPOSITE: &str = "{05f5cfe2-4733-4950-a6bb-07aad01a3a84}";
+    const SYSTEM_CONTAINER: &str = "{00000000-0000-0000-ffff-ffffffffffff}";
+    const VIRTUAL_BUS: &str = "vigembus";
+    const CLIMB: usize = 4;
+    const DESCENT: usize = 3;
     const HIDHIDE_KEYS: [&str; 3] = [
         r"SOFTWARE\Nefarius Software Solutions e.U.\Nefarius Software Solutions e.U. HidHide",
         r"SOFTWARE\Classes\SOFTWARE\Nefarius Software Solutions e.U.\Nefarius Software Solutions e.U. HidHide",
@@ -113,7 +139,332 @@ mod imp {
     }
 
     pub fn scanner() -> Option<Box<dyn Scanner>> {
-        Some(Box::new(HidScanner::new()))
+        Some(Box::new(XInputScanner::new()))
+    }
+
+    pub fn answer_probe() -> ! {
+        let code = PROBE_MARK | xinput::survey() as u32;
+        unsafe {
+            TerminateProcess(GetCurrentProcess(), code);
+        }
+        std::process::exit(code as i32)
+    }
+
+    pub fn probe(source: &Path, dir: &Path, flag: &str) -> Option<u8> {
+        let copy = dir.join("EnJoycon-sonde.exe");
+        let same = |a: &Path, b: &Path| {
+            let size = |p: &Path| std::fs::metadata(p).ok().map(|m| m.len());
+            size(a).is_some() && size(a) == size(b)
+        };
+        if !same(source, &copy) {
+            let _ = std::fs::create_dir_all(dir);
+            let _ = std::fs::copy(source, &copy);
+        }
+        if !same(source, &copy) {
+            return None;
+        }
+        let mut child = Command::new(&copy)
+            .arg(flag)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .ok()?;
+        let deadline = Instant::now() + PROBE_TIMEOUT;
+        let code = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status.code()? as u32,
+                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(15)),
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+            }
+        };
+        (code & !PROBE_PORTS == PROBE_MARK).then_some((code & PROBE_PORTS) as u8)
+    }
+
+    struct Device(HANDLE);
+
+    impl Device {
+        fn open(interface: &str) -> Option<Self> {
+            let path = wide(interface);
+            let handle = unsafe {
+                CreateFileW(
+                    path.as_ptr(),
+                    GENERIC_READ | GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    null(),
+                    OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL,
+                    null_mut(),
+                )
+            };
+            (handle != INVALID_HANDLE_VALUE && !handle.is_null()).then_some(Self(handle))
+        }
+
+        fn control(&self, code: u32, input: &[u8], output: &mut [u8]) -> Option<usize> {
+            let mut returned = 0u32;
+            let done = unsafe {
+                DeviceIoControl(
+                    self.0,
+                    code,
+                    input.as_ptr().cast(),
+                    input.len() as u32,
+                    if output.is_empty() {
+                        null_mut()
+                    } else {
+                        output.as_mut_ptr().cast()
+                    },
+                    output.len() as u32,
+                    &mut returned,
+                    null_mut(),
+                )
+            };
+            (done != 0).then_some(returned as usize)
+        }
+    }
+
+    impl Drop for Device {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+
+    pub fn led(interface: &str) -> Option<u8> {
+        let device = Device::open(interface)?;
+        let mut reply = [0u8; 3];
+        let read = device.control(XUSB_GET_LED_STATE, &[0x01, 0x01, 0x00], &mut reply)?;
+        (read >= reply.len()).then_some(reply[2])
+    }
+
+    pub fn light(interface: &str, led: u8) -> bool {
+        Device::open(interface).is_some_and(|device| {
+            device
+                .control(XUSB_SET_STATE, &[0, led, 0, 0, XUSB_LED_ONLY], &mut [])
+                .is_some()
+        })
+    }
+
+    fn strings(buf: &[u16]) -> Vec<String> {
+        buf.split(|unit| *unit == 0)
+            .filter(|part| !part.is_empty())
+            .map(String::from_utf16_lossy)
+            .collect()
+    }
+
+    fn interfaces(class: &GUID) -> Vec<String> {
+        if emulated() {
+            return Vec::new();
+        }
+        for _ in 0..3 {
+            let mut len = 0u32;
+            let sized = unsafe {
+                CM_Get_Device_Interface_List_SizeW(
+                    &mut len,
+                    class,
+                    null(),
+                    CM_GET_DEVICE_INTERFACE_LIST_PRESENT,
+                )
+            };
+            if sized != CR_SUCCESS || len <= 1 {
+                break;
+            }
+            let mut buf = vec![0u16; len as usize];
+            let listed = unsafe {
+                CM_Get_Device_Interface_ListW(
+                    class,
+                    null(),
+                    buf.as_mut_ptr(),
+                    len,
+                    CM_GET_DEVICE_INTERFACE_LIST_PRESENT,
+                )
+            };
+            match listed {
+                CR_SUCCESS => return strings(&buf),
+                CR_BUFFER_SMALL => continue,
+                _ => break,
+            }
+        }
+        Vec::new()
+    }
+
+    pub fn xusb_interfaces() -> Vec<String> {
+        interfaces(&XUSB)
+    }
+
+    #[cfg(test)]
+    pub fn hid_interfaces() -> Vec<String> {
+        interfaces(&GUID::from_u128(0x4D1E55B2_F16F_11CF_88CB_001111000030))
+    }
+
+    fn node(id: &str) -> Option<u32> {
+        let id = wide(id);
+        let mut node = 0u32;
+        let found = unsafe { CM_Locate_DevNodeW(&mut node, id.as_ptr(), CM_LOCATE_DEVNODE_NORMAL) };
+        (found == CR_SUCCESS).then_some(node)
+    }
+
+    fn parent(node: u32) -> Option<u32> {
+        let mut up = 0u32;
+        (unsafe { CM_Get_Parent(&mut up, node, 0) } == CR_SUCCESS).then_some(up)
+    }
+
+    fn children(node: u32) -> Vec<u32> {
+        let mut found = Vec::new();
+        let mut next = 0u32;
+        let mut more = unsafe { CM_Get_Child(&mut next, node, 0) } == CR_SUCCESS;
+        while more && found.len() < 32 {
+            found.push(next);
+            let current = next;
+            more = unsafe { CM_Get_Sibling(&mut next, current, 0) } == CR_SUCCESS;
+        }
+        found
+    }
+
+    fn node_id(node: u32) -> Option<String> {
+        let mut buf = [0u16; 512];
+        let read = unsafe { CM_Get_Device_IDW(node, buf.as_mut_ptr(), buf.len() as u32, 0) };
+        if read != CR_SUCCESS {
+            return None;
+        }
+        strings(&buf).into_iter().next().map(|id| id.to_uppercase())
+    }
+
+    fn node_strings(node: u32, property: u32) -> Vec<String> {
+        let mut kind = 0u32;
+        let mut buf = [0u16; 1024];
+        let mut size = std::mem::size_of_val(&buf) as u32;
+        let read = unsafe {
+            CM_Get_DevNode_Registry_PropertyW(
+                node,
+                property,
+                &mut kind,
+                buf.as_mut_ptr().cast(),
+                &mut size,
+                0,
+            )
+        };
+        if read != CR_SUCCESS {
+            return Vec::new();
+        }
+        let len = (size as usize / 2).min(buf.len());
+        strings(&buf[..len])
+            .into_iter()
+            .map(|text| text.to_lowercase())
+            .collect()
+    }
+
+    fn node_text(node: u32, property: u32) -> Option<String> {
+        node_strings(node, property).into_iter().next()
+    }
+
+    fn class_of(node: u32) -> Option<String> {
+        node_text(node, CM_DRP_CLASSGUID)
+    }
+
+    fn filtered(node: u32) -> bool {
+        class_of(node)
+            .is_some_and(|class| [HID_CLASS, XNA_COMPOSITE, XBOX_COMPOSITE].contains(&&*class))
+    }
+
+    fn emulated_pad(node: u32) -> bool {
+        let mut current = Some(node);
+        for _ in 0..=CLIMB {
+            let Some(at) = current else {
+                break;
+            };
+            let named = node_text(at, CM_DRP_SERVICE).is_some_and(|s| s == VIRTUAL_BUS)
+                || node_strings(at, CM_DRP_HARDWAREID)
+                    .iter()
+                    .any(|id| id.contains(VIRTUAL_BUS));
+            if named {
+                return true;
+            }
+            current = parent(at);
+        }
+        false
+    }
+
+    fn note(found: &mut Vec<String>, id: Option<String>) {
+        if let Some(id) = id {
+            if !found.contains(&id) {
+                found.push(id);
+            }
+        }
+    }
+
+    fn gather(node: u32, depth: usize, found: &mut Vec<String>) {
+        if depth >= DESCENT {
+            return;
+        }
+        for child in children(node) {
+            if class_of(child).as_deref() == Some(HID_CLASS) {
+                note(found, node_id(child));
+            }
+            gather(child, depth + 1, found);
+        }
+    }
+
+    fn physical(own: &[String]) -> Vec<(String, u32)> {
+        let mut pads: Vec<(String, u32)> = Vec::new();
+        for interface in xusb_interfaces() {
+            if own.iter().any(|o| o.eq_ignore_ascii_case(&interface)) {
+                continue;
+            }
+            let Some(id) = super::instance_id(&interface).map(|id| id.to_uppercase()) else {
+                continue;
+            };
+            let Some(node) = node(&id) else {
+                continue;
+            };
+            if !emulated_pad(node) && !pads.iter().any(|(known, _)| *known == id) {
+                pads.push((id, node));
+            }
+        }
+        pads
+    }
+
+    pub fn physical_pads(own: &[String]) -> Vec<String> {
+        physical(own).into_iter().map(|(id, _)| id).collect()
+    }
+
+    pub fn hide_targets(own: &[String], every: bool) -> Vec<String> {
+        let mut found = Vec::new();
+        let pads = if every {
+            xusb_interfaces()
+                .iter()
+                .filter_map(|interface| super::instance_id(interface))
+                .filter_map(|id| node(&id).map(|node| (id.to_uppercase(), node)))
+                .collect()
+        } else {
+            physical(own)
+        };
+        for (id, pad) in pads {
+            note(&mut found, Some(id));
+            gather(pad, 0, &mut found);
+            let container = node_text(pad, CM_DRP_BASE_CONTAINERID)
+                .filter(|container| container != SYSTEM_CONTAINER);
+            let mut current = pad;
+            for _ in 0..CLIMB {
+                let Some(up) = parent(current) else {
+                    break;
+                };
+                if container.is_none() || node_text(up, CM_DRP_BASE_CONTAINERID) != container {
+                    break;
+                }
+                if filtered(up) {
+                    note(&mut found, node_id(up));
+                    gather(up, 0, &mut found);
+                }
+                current = up;
+            }
+        }
+        found
     }
 
     type Action = Box<dyn Fn()>;
@@ -465,6 +816,18 @@ mod imp {
         None
     }
 
+    pub fn answer_probe() -> ! {
+        std::process::exit(0)
+    }
+
+    pub fn probe(_source: &Path, _dir: &Path, _flag: &str) -> Option<u8> {
+        None
+    }
+
+    pub fn hide_targets(_own: &[String], _every: bool) -> Vec<String> {
+        Vec::new()
+    }
+
     pub fn on_session_end(_window: isize, _action: Box<dyn Fn()>) -> bool {
         false
     }
@@ -560,6 +923,45 @@ pub fn uptime() -> Option<Duration> {
 
 pub fn instance_id(interface: &str) -> Option<String> {
     imp::instance_id(interface).or_else(|| hide::instance_from_path(interface))
+}
+
+pub const PROBE_FLAG: &str = "--sonde";
+
+pub fn answer_probe() -> ! {
+    imp::answer_probe()
+}
+
+#[cfg(not(test))]
+fn probe_source() -> Option<PathBuf> {
+    std::env::current_exe().ok()
+}
+
+#[cfg(test)]
+fn probe_source() -> Option<PathBuf> {
+    std::env::var_os("ENJOYCON_EXE").map(PathBuf::from)
+}
+
+pub fn probe(dir: &Path) -> Option<u8> {
+    imp::probe(&probe_source()?, dir, PROBE_FLAG)
+}
+
+#[cfg(windows)]
+pub use imp::{led, light, physical_pads, xusb_interfaces};
+
+pub fn originals() -> Vec<String> {
+    #[cfg(windows)]
+    let own = crate::xinput::own_interfaces();
+    #[cfg(not(windows))]
+    let own = Vec::new();
+    imp::hide_targets(&own, false)
+}
+
+#[cfg(all(test, windows))]
+pub use imp::hid_interfaces;
+
+#[cfg(all(test, windows))]
+pub fn hide_targets_of_everything() -> Vec<String> {
+    imp::hide_targets(&[], true)
 }
 
 pub fn executable() -> String {
