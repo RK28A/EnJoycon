@@ -8,28 +8,24 @@ permissions:
   contents: read
 
 jobs:
-  manette:
-    runs-on: windows-11-arm
-    timeout-minutes: 30
+  masquage:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      CARGO_TERM_COLOR: always
     steps:
       - uses: actions/checkout@v7
 
       - name: Installer Rust
-        shell: pwsh
         run: |
-          if (Get-Command rustup -ErrorAction SilentlyContinue) {
-            rustup toolchain install stable --profile minimal --no-self-update
-            rustup default stable
-          } else {
-            Invoke-WebRequest https://win.rustup.rs/aarch64 -OutFile rustup-init.exe
-            .\rustup-init.exe -y --profile minimal --default-toolchain stable
-            Add-Content $env:GITHUB_PATH "$env:USERPROFILE\.cargo\bin"
-          }
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
 
-      - name: Banc d'essai ViGEmBus
-        timeout-minutes: 20
+      - name: Tests
+        run: cargo test --release --locked
+
+      - name: Banc d'essai HidHide
+        timeout-minutes: 8
         env:
           ENJOYCON_BANC: "1"
-        run: |
-          rustc -vV
-          cargo test --locked -- --ignored --nocapture --test-threads=1 bench_vigembus
+        run: cargo test --release --locked -- --ignored --nocapture --test-threads=1 bench_hidhide
