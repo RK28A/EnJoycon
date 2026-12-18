@@ -1,4 +1,4 @@
-use crate::hide::{self, Hider, Shield};
+use crate::hide::{self, Hider, Ledger, Shield};
 use crate::platform::{self, HidHideCli, System};
 use crate::setup::{self, Backend, Tool};
 use crate::vpad::{xb, Driver, DriverStatus, PadState, VirtualPad};
@@ -100,6 +100,30 @@ fn raw(cli: &Path, command: &str) {
     }
 }
 
+fn bytes(cli: &Path, command: &str) {
+    if let Ok(out) = Command::new(cli).arg(command).stdin(Stdio::null()).output() {
+        let hex: Vec<String> = out.stdout.iter().map(|b| format!("{b:02x}")).collect();
+        println!("> {command} (octets) : {}", hex.join(" "));
+    }
+}
+
+fn shell(program: &str, args: &[&str]) {
+    let output = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .output();
+    match output {
+        Ok(out) => println!(
+            "$ {program} {} : {:?}\n{}{}",
+            args.join(" "),
+            out.status.code(),
+            hide::decode(&out.stdout),
+            hide::decode(&out.stderr)
+        ),
+        Err(e) => println!("$ {program} : {e}"),
+    }
+}
+
 fn hid_devices() -> Vec<(u16, String)> {
     let Ok(api) = hidapi::HidApi::new() else {
         return Vec::new();
@@ -191,6 +215,7 @@ fn bench_hidhide_installs_and_hides_a_device() {
     for command in [
         "--version",
         "--cloak-state",
+        "--inv-state",
         "--app-list",
         "--dev-list",
         "--dev-gaming",
@@ -218,18 +243,71 @@ fn bench_hidhide_installs_and_hides_a_device() {
     let exe = platform::executable();
     println!("exécutable : {exe}");
     let mut hider = Hider::new(HidHideCli(cli.clone()), exe);
-    let mut known = Vec::new();
-    let on = hider.sync(true, &mut known, &target);
-    println!("masquage : {on:?}, mémorisés {known:?}");
+    let mut ledger = Ledger::default();
+    let on = hider.sync(true, &mut ledger, &target);
+    println!("masquage : {on:?}, mémoire {ledger:?}");
     for command in ["--app-list", "--dev-list", "--cloak-state"] {
         raw(&cli, command);
     }
-    let off = hider.sync(false, &mut known, &target);
-    println!("retour : {off:?}, mémorisés {known:?}");
+    let off = hider.sync(false, &mut ledger, &target);
+    println!("retour : {off:?}, mémoire {ledger:?}");
     for command in ["--dev-list", "--cloak-state"] {
         raw(&cli, command);
     }
+
+    let exe = platform::executable();
+    for round in 1..=2 {
+        shell(cli.to_str().unwrap(), &["--app-reg", &exe]);
+        println!("(inscription n° {round} du même exécutable)");
+    }
+    shell("cmd.exe", &["/c", "chcp"]);
+
+    let mut copies = Vec::new();
+    for name in ["Jeux vidéo", "ゲーム ソ"] {
+        let folder = scratch(name);
+        let copy = folder.join("EnJoycon été.exe");
+        std::fs::copy(std::env::current_exe().unwrap(), &copy).unwrap();
+        let accented = copy.to_str().unwrap().to_owned();
+        println!("copie : {accented}");
+        let mut elsewhere = Hider::new(HidHideCli(cli.clone()), accented);
+        let mut memo = Ledger::default();
+        let seen = elsewhere.sync(true, &mut memo, &target);
+        println!("masquage depuis la copie : {seen:?}, mémoire {memo:?}");
+        raw(&cli, "--app-list");
+        bytes(&cli, "--app-list");
+        shell(
+            "reg.exe",
+            &[
+                "query",
+                r"HKLM\SYSTEM\CurrentControlSet\Services\HidHide\Parameters",
+            ],
+        );
+        let back = elsewhere.sync(false, &mut memo, &target);
+        println!("retour : {back:?}, mémoire {memo:?}");
+        for command in ["--dev-list", "--cloak-state"] {
+            raw(&cli, command);
+        }
+        let _ = std::fs::remove_dir_all(folder);
+        copies.push((name, seen, back));
+    }
+
+    shell(cli.to_str().unwrap(), &["--inv-on"]);
+    raw(&cli, "--inv-state");
+    let mut inverse = Hider::new(HidHideCli(cli.clone()), platform::executable());
+    let mut memo = Ledger::default();
+    let inverted = inverse.sync(true, &mut memo, &target);
+    println!("liste inversée : {inverted:?}, mémoire {memo:?}");
+    shell(cli.to_str().unwrap(), &["--inv-off"]);
+    for command in ["--inv-state", "--app-list", "--dev-list", "--cloak-state"] {
+        raw(&cli, command);
+    }
+
     assert!(!target.is_empty(), "aucun périphérique HID pour l'essai");
+    assert_eq!(inverted, Shield::Inverted);
     assert_eq!(on, Shield::Active(target.len()));
     assert_eq!(off, Shield::Idle);
+    for (name, seen, back) in copies {
+        assert_eq!(seen, Shield::Active(target.len()), "{name}");
+        assert_eq!(back, Shield::Idle, "{name}");
+    }
 }

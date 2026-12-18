@@ -36,6 +36,7 @@ pub struct Config {
     pub settings: Settings,
     pub learned: BTreeMap<String, LearnedDevice>,
     pub hidden: Vec<String>,
+    pub cloak_raised: bool,
     pub hidhide_installed: Option<u64>,
 }
 

@@ -99,6 +99,8 @@ pub struct EnJoyconApp {
 impl EnJoyconApp {
     pub fn new(cc: &eframe::CreationContext<'_>, hub: Arc<Hub>) -> Self {
         theme::install(&cc.egui_ctx);
+        let closing = hub.clone();
+        platform::on_session_end(cc, move || closing.shutdown());
         Self {
             hub,
             snap: Snapshot::default(),
@@ -723,6 +725,7 @@ fn hide_hint(snap: &Snapshot) -> (String, bool) {
         (_, Shield::Idle) => ("Évite les doublons dans les jeux", false),
         (_, Shield::Silent) => ("HidHide ne répond pas", true),
         (_, Shield::Denied) => ("HidHide a refusé EnJoycon", true),
+        (_, Shield::Inverted) => ("Mode inversé de HidHide actif", true),
         (_, Shield::Active(_)) => ("Joy-Con invisibles pour les jeux", false),
     };
     (text.to_owned(), alert)
@@ -1171,6 +1174,7 @@ mod tests {
             Shield::Restart,
             Shield::Silent,
             Shield::Denied,
+            Shield::Inverted,
             Shield::Active(2),
         ];
         for job in jobs {

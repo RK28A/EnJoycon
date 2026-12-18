@@ -17,11 +17,12 @@ Sans manette sous la main, le bouton « Voir la démo » (ou `EnJoycon.exe --dem
 
 Le jeu voit à la fois le Joy-Con d'origine et la manette virtuelle. La plupart des jeux n'écoutent que la manette Xbox, mais pas tous.
 
-Activez « Masquer les Joy-Con » : EnJoycon installe [HidHide](https://github.com/nefarius/HidHide) si besoin (il faut alors redémarrer Windows, une seule fois), puis cache les Joy-Con d'origine aux jeux tant qu'il est ouvert. À la fermeture, ils redeviennent visibles.
+Activez « Masquer les Joy-Con » : EnJoycon installe [HidHide](https://github.com/nefarius/HidHide) si besoin (il faut alors redémarrer Windows, une seule fois), puis cache les Joy-Con d'origine aux jeux tant qu'il est ouvert. Quand vous le fermez, ou quand Windows s'éteint, ils redeviennent visibles.
 
 - EnJoycon ne touche qu'aux manettes qu'il a masquées lui-même : vos réglages HidHide restent intacts.
 - Après un arrêt brutal (plantage, fin de tâche), les Joy-Con restent masqués. Relancez EnJoycon puis fermez-le normalement, ou désactivez l'option.
 - Si l'option indique que HidHide ne répond pas, fermez sa fenêtre de configuration : HidHide n'accepte qu'un programme à la fois.
+- Le mode inversé de HidHide n'est pas pris en charge : tant qu'il est actif, EnJoycon ne masque rien.
 - Sans HidHide, dans Steam : désactivez Steam Input pour les manettes Switch (Paramètres, Manette).
 
 ## Ce qu'EnJoycon installe
@@ -56,7 +57,7 @@ Les réglages et l'apprentissage sont enregistrés dans `%APPDATA%\EnJoycon\conf
 
 ## État du projet
 
-Première version. Le filtre est validé par simulation (parties aléatoires sur des sticks bruités, collants ou à faux contacts) et l'ensemble compte une soixantaine de tests automatiques. À chaque release, le workflow télécharge les deux installateurs sur une machine Windows et contrôle leur empreinte. Les essais sur de vraies manettes restent à faire : les retours sont bienvenus. Les Joy-Con de la Switch 2 ne sont pas pris en charge.
+Première version. Le filtre est validé par simulation (parties aléatoires sur des sticks bruités, collants ou à faux contacts) et l'ensemble compte plus de soixante-dix tests automatiques. L'installation des pilotes, la manette virtuelle (relue par XInput) et le masquage HidHide ont été essayés sur des machines Windows de test. À chaque release, le workflow télécharge de nouveau les deux installateurs et contrôle leur empreinte. Les essais avec de vraies manettes restent à faire : les retours sont bienvenus. Les Joy-Con de la Switch 2 ne sont pas pris en charge.
 
 ## Compiler
 
@@ -72,7 +73,7 @@ cargo build --release
 cargo run -- --demo
 ```
 
-Pour publier une version : mettez à jour `version` dans `Cargo.toml`, puis créez une release GitHub dont le tag porte le même nom (`v0.1.0`). Le workflow `Release` compile `EnJoycon.exe` sous Windows et l'attache à la release. Pousser le tag seul fonctionne aussi.
+Pour publier une version : mettez à jour `version` dans `Cargo.toml`, puis créez une release GitHub dont le tag porte le même nom (`v0.1.0`). Le workflow `Release` compile `EnJoycon.exe` sous Windows et l'attache à la release. Pousser le tag seul fonctionne aussi. Une fois le workflow sur la branche par défaut, il se lance également à la main depuis l'onglet Actions, avec une option pour essayer l'installation réelle des pilotes.
 
 ## Crédits
 

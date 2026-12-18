@@ -1,6 +1,7 @@
 use crate::hide::{self, Cli};
 use crate::hub::Scanner;
 use crate::setup::{Backend, Fault, Launch};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -24,8 +25,8 @@ mod imp {
     };
     use windows_sys::Win32::Devices::Properties::{DEVPKEY_Device_InstanceId, DEVPROP_TYPE_STRING};
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_CANCELLED, ERROR_SUCCESS,
-        WAIT_OBJECT_0, WAIT_TIMEOUT,
+        CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_CANCELLED, ERROR_SUCCESS, HWND,
+        LPARAM, LRESULT, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
     };
     use windows_sys::Win32::Networking::WinInet::{
         HttpQueryInfoW, InternetCloseHandle, InternetOpenUrlW, InternetOpenW, InternetReadFile,
@@ -45,11 +46,12 @@ mod imp {
         CreateMutexW, GetExitCodeProcess, WaitForSingleObject, CREATE_NO_WINDOW,
     };
     use windows_sys::Win32::UI::Shell::{
-        ShellExecuteExW, ShellExecuteW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC,
-        SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+        DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass, ShellExecuteExW, ShellExecuteW,
+        SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        MessageBoxW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, SW_SHOWNORMAL,
+        MessageBoxW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, SW_SHOWNORMAL, WM_ENDSESSION,
+        WM_NCDESTROY,
     };
 
     const NET_TIMEOUT_MS: u32 = 20_000;
@@ -57,6 +59,7 @@ mod imp {
     const INSTALL_TIMEOUT_MS: u32 = 15 * 60 * 1000;
     const CLI_TIMEOUT: Duration = Duration::from_secs(4);
     const CLI_NAME: &str = "HidHideCLI.exe";
+    const SESSION_HOOK: usize = 0x454A;
     const HIDHIDE_KEYS: [&str; 3] = [
         r"SOFTWARE\Nefarius Software Solutions e.U.\Nefarius Software Solutions e.U. HidHide",
         r"SOFTWARE\Classes\SOFTWARE\Nefarius Software Solutions e.U.\Nefarius Software Solutions e.U. HidHide",
@@ -111,6 +114,45 @@ mod imp {
 
     pub fn scanner() -> Option<Box<dyn Scanner>> {
         Some(Box::new(HidScanner::new()))
+    }
+
+    type Action = Box<dyn Fn()>;
+
+    unsafe extern "system" fn session_proc(
+        window: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        _id: usize,
+        data: usize,
+    ) -> LRESULT {
+        let action = data as *mut Action;
+        if message == WM_ENDSESSION && wparam != 0 {
+            unsafe { (*action)() };
+        }
+        if message == WM_NCDESTROY {
+            unsafe {
+                RemoveWindowSubclass(window, Some(session_proc), SESSION_HOOK);
+                drop(Box::from_raw(action));
+            }
+        }
+        unsafe { DefSubclassProc(window, message, wparam, lparam) }
+    }
+
+    pub fn on_session_end(window: isize, action: Action) -> bool {
+        let data = Box::into_raw(Box::new(action));
+        let hooked = unsafe {
+            SetWindowSubclass(
+                window as HWND,
+                Some(session_proc),
+                SESSION_HOOK,
+                data as usize,
+            )
+        } != 0;
+        if !hooked {
+            drop(unsafe { Box::from_raw(data) });
+        }
+        hooked
     }
 
     struct Net(*mut c_void);
@@ -423,6 +465,10 @@ mod imp {
         None
     }
 
+    pub fn on_session_end(_window: isize, _action: Box<dyn Fn()>) -> bool {
+        false
+    }
+
     pub fn download(
         _url: &str,
         _dest: &Path,
@@ -473,6 +519,12 @@ pub fn scanner() -> Option<Box<dyn Scanner>> {
     imp::scanner()
 }
 
+pub fn on_session_end(window: &impl HasWindowHandle, action: impl Fn() + 'static) {
+    if let Ok(RawWindowHandle::Win32(native)) = window.window_handle().map(|h| h.as_raw()) {
+        imp::on_session_end(native.hwnd.get(), Box::new(action));
+    }
+}
+
 pub struct System;
 
 impl Backend for System {
@@ -511,11 +563,18 @@ pub fn instance_id(interface: &str) -> Option<String> {
 }
 
 pub fn executable() -> String {
-    std::env::current_exe()
+    let path = std::env::current_exe()
         .ok()
         .and_then(|path| path.to_str().map(str::to_owned))
-        .map(|path| path.trim_start_matches(r"\\?\").to_owned())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    plain_path(&path)
+}
+
+fn plain_path(path: &str) -> String {
+    match path.strip_prefix(r"\\?\UNC\") {
+        Some(share) => format!(r"\\{share}"),
+        None => path.strip_prefix(r"\\?\").unwrap_or(path).to_owned(),
+    }
 }
 
 #[cfg(all(test, windows))]
@@ -646,6 +705,53 @@ mod tests {
     }
 
     #[test]
+    fn runs_the_cleanup_only_when_the_session_really_ends() {
+        use std::cell::Cell;
+        use std::ptr::{null, null_mut};
+        use std::rc::Rc;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, SendMessageW, WM_ENDSESSION, WM_QUERYENDSESSION,
+        };
+
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let window = unsafe {
+            CreateWindowExW(
+                0,
+                class.as_ptr(),
+                null(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null(),
+            )
+        };
+        assert!(!window.is_null());
+        let runs = Rc::new(Cell::new(0));
+        let seen = runs.clone();
+        assert!(imp::on_session_end(
+            window as isize,
+            Box::new(move || seen.set(seen.get() + 1))
+        ));
+        unsafe {
+            SendMessageW(window, WM_QUERYENDSESSION, 0, 0);
+            SendMessageW(window, WM_ENDSESSION, 0, 0);
+        }
+        assert_eq!(runs.get(), 0);
+        unsafe {
+            SendMessageW(window, WM_ENDSESSION, 1, 0);
+        }
+        assert_eq!(runs.get(), 1);
+        assert_eq!(Rc::strong_count(&runs), 2);
+        assert_ne!(unsafe { DestroyWindow(window) }, 0);
+        assert_eq!(Rc::strong_count(&runs), 1);
+    }
+
+    #[test]
     fn reads_the_machine_state_without_failing() {
         assert!(uptime().is_some_and(|up| up > Duration::ZERO));
         assert!(executable().to_lowercase().ends_with(".exe"));
@@ -657,5 +763,14 @@ mod tests {
             Some(r"HID\VID_057E&PID_2009\7&1A2B3C&0&0000")
         );
         let _ = hidhide_cli();
+        assert_eq!(
+            plain_path(r"\\?\C:\Jeux\EnJoycon.exe"),
+            r"C:\Jeux\EnJoycon.exe"
+        );
+        assert_eq!(
+            plain_path(r"\\?\UNC\nas\jeux\EnJoycon.exe"),
+            r"\\nas\jeux\EnJoycon.exe"
+        );
+        assert_eq!(plain_path(r"C:\Jeux\EnJoycon.exe"), r"C:\Jeux\EnJoycon.exe");
     }
 }

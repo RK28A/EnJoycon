@@ -1,13 +1,13 @@
 use crate::config::{Config, LearnedDevice, Settings};
 use crate::filter::{CalibrationOutcome, DriftFilter, StickView, V2};
-use crate::hide::{self, Hider, Shield};
+use crate::hide::{self, Hider, Ledger, Shield};
 use crate::joycon::{Buttons, Kind};
 use crate::platform::{self, HidHideCli};
-use crate::setup::{self, Backend, Failure, Job, Step, Tool};
+use crate::setup::{self, Backend, Failure, Fault, Job, Launch, Package, Step, Tool};
 use crate::sim::{SimPlayer, SimStick};
 use crate::vpad::{self, Driver, DriverStatus, PadState, Part, Role, VirtualPad};
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
@@ -41,12 +41,38 @@ fn restarted_since(at: u64) -> bool {
 }
 
 fn staging_dir() -> PathBuf {
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
     let name = if cfg!(test) {
-        format!("EnJoycon-essai-{}", std::process::id())
+        format!(
+            "EnJoycon-essai-{}-{}",
+            std::process::id(),
+            SERIAL.fetch_add(1, Ordering::Relaxed)
+        )
     } else {
         "EnJoycon".to_owned()
     };
     std::env::temp_dir().join(name)
+}
+
+struct Queued<'a> {
+    backend: &'a dyn Backend,
+    turn: &'a Mutex<()>,
+}
+
+impl Backend for Queued<'_> {
+    fn download(
+        &self,
+        url: &str,
+        dest: &Path,
+        progress: &mut dyn FnMut(u64, Option<u64>),
+    ) -> Result<(), Fault> {
+        self.backend.download(url, dest, progress)
+    }
+
+    fn launch(&self, file: &Path, args: &str, started: &mut dyn FnMut()) -> Result<u32, Launch> {
+        let _turn = lock(self.turn);
+        self.backend.launch(file, args, started)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -251,7 +277,7 @@ impl PadSlot {
 struct State {
     settings: Settings,
     learned: BTreeMap<String, LearnedDevice>,
-    hidden: Vec<String>,
+    ledger: Ledger,
     hidhide_installed: Option<u64>,
     devices: Vec<Arc<Device>>,
     driver: DriverStatus,
@@ -266,6 +292,8 @@ struct State {
 pub struct Hub {
     epoch: Instant,
     backend: Arc<dyn Backend + Send + Sync>,
+    staging: PathBuf,
+    installing: Mutex<()>,
     state: Mutex<State>,
     wake: Condvar,
     settings_rev: AtomicU64,
@@ -312,10 +340,15 @@ impl Hub {
         let hub = Arc::new(Hub {
             epoch: Instant::now(),
             backend,
+            staging: staging_dir(),
+            installing: Mutex::new(()),
             state: Mutex::new(State {
                 settings: config.settings,
                 learned: config.learned,
-                hidden: config.hidden,
+                ledger: Ledger {
+                    hidden: config.hidden,
+                    raised: config.cloak_raised,
+                },
                 hidhide_installed: config.hidhide_installed,
                 devices: Vec::new(),
                 driver: DriverStatus::Missing,
@@ -404,6 +437,10 @@ impl Hub {
     }
 
     pub fn install(self: &Arc<Self>, tool: Tool) {
+        self.install_from(tool, tool.package());
+    }
+
+    fn install_from(self: &Arc<Self>, tool: Tool, package: &'static Package) {
         let attempts = {
             let mut st = lock(&self.state);
             let job = &mut st.setup[tool.index()];
@@ -420,8 +457,17 @@ impl Hub {
         };
         let hub = self.clone();
         let work = move || {
-            let outcome = setup::run(tool.package(), &staging_dir(), &*hub.backend, &mut |step| {
-                lock(&hub.state).setup[tool.index()] = Job::Running(step);
+            let backend = Queued {
+                backend: &*hub.backend,
+                turn: &hub.installing,
+            };
+            let outcome = setup::run(package, &hub.staging, &backend, &mut |step| {
+                let mut st = lock(&hub.state);
+                st.setup[tool.index()] = Job::Running(step);
+                if tool == Tool::HidHide && step == Step::Consent {
+                    st.hidhide_installed = Some(unix_now());
+                    st.dirty.get_or_insert_with(Instant::now);
+                }
             });
             hub.installed(tool, outcome.map_err(|e| e.failure), attempts);
         };
@@ -445,7 +491,12 @@ impl Hub {
         if tool == Tool::HidHide {
             match outcome {
                 Ok(_) => st.hidhide_installed = Some(unix_now()),
-                Err(_) => st.settings.hide_originals = false,
+                Err(failure) => {
+                    st.settings.hide_originals = false;
+                    if failure != Failure::Stalled {
+                        st.hidhide_installed = None;
+                    }
+                }
             }
             st.dirty.get_or_insert_with(Instant::now);
         }
@@ -552,7 +603,8 @@ impl Hub {
             Config {
                 settings: st.settings,
                 learned: st.learned.clone(),
-                hidden: st.hidden.clone(),
+                hidden: st.ledger.hidden.clone(),
+                cloak_raised: st.ledger.raised,
                 hidhide_installed: st.hidhide_installed,
             }
         };
@@ -852,7 +904,7 @@ impl Hub {
                 st.driver = driver.status();
             }
             let patience = match shield {
-                Shield::Silent | Shield::Denied => SHIELD_RETRY,
+                Shield::Silent | Shield::Denied | Shield::Inverted => SHIELD_RETRY,
                 _ => DRIVER_RETRY,
             };
             if recheck || changed || shield_checked.is_none_or(|at| at.elapsed() >= patience) {
@@ -869,7 +921,9 @@ impl Hub {
             dev.stop.store(true, Ordering::Relaxed);
         }
         if let Some(hider) = hider.as_mut() {
-            hider.release(&[]);
+            let mut ledger = lock(&self.state).ledger.clone();
+            hider.release(&mut ledger);
+            lock(&self.state).ledger = ledger;
         }
     }
 
@@ -877,18 +931,18 @@ impl Hub {
         if !self.supported.load(Ordering::Relaxed) {
             return Shield::Unavailable;
         }
-        let (enabled, mut known, installed) = {
+        let (enabled, mut ledger, installed) = {
             let st = lock(&self.state);
             if matches!(st.setup[Tool::HidHide.index()], Job::Running(_)) {
                 return st.shield;
             }
             (
                 st.settings.hide_originals,
-                st.hidden.clone(),
+                st.ledger.clone(),
                 st.hidhide_installed,
             )
         };
-        let before = known.clone();
+        let before = ledger.clone();
         let cli = platform::hidhide_cli();
         let due = installed.is_some_and(|at| !restarted_since(at));
         let pending = if cli.is_some() && !due {
@@ -906,14 +960,14 @@ impl Hub {
             cli.map(|path| move || Hider::new(HidHideCli(path), platform::executable())),
             enabled,
             due,
-            &mut known,
+            &mut ledger,
             &present,
         );
 
         let mut st = lock(&self.state);
         st.shield = shield;
-        if known != before {
-            st.hidden = known;
+        if ledger != before {
+            st.ledger = ledger;
             st.dirty.get_or_insert_with(Instant::now);
         }
         if pending != installed {
@@ -1091,9 +1145,8 @@ impl Source for DemoSource {
 mod tests {
     use super::*;
     use crate::filter::StickState;
-    use crate::setup::{Fault, Launch};
-    use std::path::Path;
     use std::sync::atomic::AtomicU32;
+    use std::sync::mpsc;
 
     #[derive(Default)]
     struct Tampered {
@@ -1162,7 +1215,7 @@ mod tests {
         );
         assert!(!hub.settings().hide_originals);
         assert_eq!(backend.launches.load(Ordering::Relaxed), 0);
-        assert!(!staging_dir().join(Tool::ViGEmBus.package().file).exists());
+        assert!(!hub.staging.join(Tool::ViGEmBus.package().file).exists());
 
         hub.set_hide(true);
         assert!(!hub.settings().hide_originals);
@@ -1170,7 +1223,164 @@ mod tests {
         hub.snapshot(&mut snap);
         assert_eq!(snap.shield, Shield::Unavailable);
         hub.shutdown();
-        let _ = std::fs::remove_dir_all(staging_dir());
+        let _ = std::fs::remove_dir_all(&hub.staging);
+    }
+
+    const ABC: &str = "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD";
+
+    static FIRST: Package = Package {
+        file: "premier.exe",
+        url: "https://exemple.invalid/premier.exe",
+        page: "https://exemple.invalid/",
+        sha256: ABC,
+        args: "",
+    };
+
+    static SECOND: Package = Package {
+        file: "second.exe",
+        url: "https://exemple.invalid/second.exe",
+        page: "https://exemple.invalid/",
+        sha256: ABC,
+        args: "",
+    };
+
+    struct Scripted {
+        exits: Mutex<mpsc::Receiver<Result<u32, Launch>>>,
+        busy: AtomicU32,
+        overlapped: AtomicBool,
+    }
+
+    impl Scripted {
+        fn new() -> (Arc<Self>, mpsc::Sender<Result<u32, Launch>>) {
+            let (script, exits) = mpsc::channel();
+            let backend = Scripted {
+                exits: Mutex::new(exits),
+                busy: AtomicU32::new(0),
+                overlapped: AtomicBool::new(false),
+            };
+            (Arc::new(backend), script)
+        }
+    }
+
+    impl Backend for Scripted {
+        fn download(
+            &self,
+            _url: &str,
+            dest: &Path,
+            progress: &mut dyn FnMut(u64, Option<u64>),
+        ) -> Result<(), Fault> {
+            std::fs::write(dest, b"abc").map_err(|e| Fault::Storage(e.to_string()))?;
+            progress(3, Some(3));
+            Ok(())
+        }
+
+        fn launch(
+            &self,
+            _file: &Path,
+            _args: &str,
+            started: &mut dyn FnMut(),
+        ) -> Result<u32, Launch> {
+            if self.busy.fetch_add(1, Ordering::SeqCst) > 0 {
+                self.overlapped.store(true, Ordering::SeqCst);
+            }
+            let exit = lock(&self.exits)
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap_or(Err(Launch::Failed("scénario épuisé".into())));
+            if matches!(exit, Ok(_) | Err(Launch::Stalled)) {
+                started();
+                thread::sleep(Duration::from_millis(60));
+            }
+            self.busy.fetch_sub(1, Ordering::SeqCst);
+            exit
+        }
+    }
+
+    fn reaches(hub: &Hub, tool: Tool, step: Step) -> bool {
+        let mut snap = Snapshot::default();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            hub.snapshot(&mut snap);
+            if snap.setup[tool.index()] == Job::Running(step) {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        false
+    }
+
+    fn marker(hub: &Hub) -> Option<u64> {
+        lock(&hub.state).hidhide_installed
+    }
+
+    #[test]
+    fn the_restart_is_owed_from_the_moment_windows_is_asked() {
+        let (backend, script) = Scripted::new();
+        let hub = Hub::start_with(Config::default(), None, backend);
+        let begin = |hub: &Arc<Hub>| {
+            hub.edit_settings(|s| s.hide_originals = true);
+            hub.install_from(Tool::HidHide, &FIRST);
+            assert!(reaches(hub, Tool::HidHide, Step::Consent));
+        };
+
+        begin(&hub);
+        assert!(marker(&hub).is_some());
+        script.send(Err(Launch::Refused)).unwrap();
+        assert_eq!(
+            settled(&hub, Tool::HidHide),
+            Job::Failed {
+                failure: Failure::Refused,
+                attempts: 1
+            }
+        );
+        assert_eq!(marker(&hub), None);
+        assert!(!hub.settings().hide_originals);
+
+        begin(&hub);
+        script.send(Ok(1603)).unwrap();
+        assert_eq!(
+            settled(&hub, Tool::HidHide),
+            Job::Failed {
+                failure: Failure::Installer(1603),
+                attempts: 2
+            }
+        );
+        assert_eq!(marker(&hub), None);
+
+        begin(&hub);
+        script.send(Err(Launch::Stalled)).unwrap();
+        assert_eq!(
+            settled(&hub, Tool::HidHide),
+            Job::Failed {
+                failure: Failure::Stalled,
+                attempts: 3
+            }
+        );
+        assert!(marker(&hub).is_some());
+        assert!(!hub.settings().hide_originals);
+
+        begin(&hub);
+        script.send(Ok(0)).unwrap();
+        assert_eq!(settled(&hub, Tool::HidHide), Job::Done { restart: false });
+        assert!(marker(&hub).is_some());
+        assert!(hub.settings().hide_originals);
+        hub.shutdown();
+        let _ = std::fs::remove_dir_all(&hub.staging);
+    }
+
+    #[test]
+    fn two_installers_never_run_side_by_side() {
+        let (backend, script) = Scripted::new();
+        let hub = Hub::start_with(Config::default(), None, backend.clone());
+        script.send(Ok(0)).unwrap();
+        script.send(Ok(3010)).unwrap();
+        hub.install_from(Tool::ViGEmBus, &FIRST);
+        hub.install_from(Tool::HidHide, &SECOND);
+        let jobs = [settled(&hub, Tool::ViGEmBus), settled(&hub, Tool::HidHide)];
+        assert!(jobs.contains(&Job::Done { restart: false }), "{jobs:?}");
+        assert!(jobs.contains(&Job::Done { restart: true }), "{jobs:?}");
+        assert!(!backend.overlapped.load(Ordering::SeqCst));
+        hub.shutdown();
+        let _ = std::fs::remove_dir_all(&hub.staging);
     }
 
     #[test]
