@@ -195,6 +195,8 @@ mod backend {
     use std::sync::Arc;
     use vigem_client::{Client, Error, TargetId, XButtons, XGamepad, Xbox360Wired};
 
+    const DEVICE_NOT_STARTED: u32 = 483;
+
     pub struct Driver {
         client: Option<Arc<Client>>,
         status: DriverStatus,
@@ -257,7 +259,12 @@ mod backend {
             let client = self.client.clone().ok_or("pilote absent")?;
             let mut target = Xbox360Wired::new(client, TargetId::XBOX360_WIRED);
             target.plugin().map_err(|e| e.to_string())?;
-            target.wait_ready().map_err(|e| e.to_string())?;
+            target.wait_ready().map_err(|e| match e {
+                Error::WinError(DEVICE_NOT_STARTED) => {
+                    "Windows n'a pas démarré la manette virtuelle".to_owned()
+                }
+                e => e.to_string(),
+            })?;
             Ok(Box::new(XPad(target)))
         }
     }

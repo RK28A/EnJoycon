@@ -3,7 +3,6 @@ name: Release
 on:
   push:
     tags: ["v*"]
-    branches: ["claude/compassionate-bardeen-kw568v"]
   workflow_dispatch:
     inputs:
       tag:
@@ -27,12 +26,11 @@ jobs:
     timeout-minutes: 45
     env:
       TAG: ${{ github.event.inputs.tag || github.ref_name }}
-      TRIAL: ${{ github.event_name == 'push' && github.ref_type == 'branch' }}
+      CARGO_TERM_COLOR: always
     steps:
       - uses: actions/checkout@v7
 
       - name: Vérifier la version
-        if: env.TRIAL != 'true'
         shell: bash
         run: |
           version="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1 | tr -d '\r')"
@@ -47,30 +45,15 @@ jobs:
           rustup default stable
 
       - name: Tests
-        id: tests
-        continue-on-error: ${{ env.TRIAL == 'true' }}
-        shell: bash
-        run: |
-          set -o pipefail
-          cargo test --release --locked 2>&1 | tee tests.log
+        run: cargo test --release --locked
 
       - name: Vérifier les installateurs épinglés
-        id: pins
-        continue-on-error: ${{ env.TRIAL == 'true' }}
-        shell: bash
-        run: |
-          set -o pipefail
-          cargo test --release --locked -- --ignored --nocapture pinned 2>&1 | tee pins.log
+        run: cargo test --release --locked -- --ignored --nocapture pinned
 
       - name: Compiler
-        id: build
-        shell: bash
-        run: |
-          set -o pipefail
-          cargo build --release --locked 2>&1 | tee build.log
+        run: cargo build --release --locked
 
       - name: Publier
-        if: env.TRIAL != 'true'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -86,67 +69,17 @@ jobs:
           fi
 
       - name: Banc d'essai ViGEmBus
-        id: vigembus
-        if: inputs.banc || env.TRIAL == 'true'
+        if: inputs.banc
         continue-on-error: true
         timeout-minutes: 8
-        shell: bash
         env:
           ENJOYCON_BANC: "1"
-        run: |
-          set -o pipefail
-          cargo test --release --locked -- --ignored --nocapture --test-threads=1 bench_vigembus 2>&1 | tee banc-vigembus.log
+        run: cargo test --release --locked -- --ignored --nocapture --test-threads=1 bench_vigembus
 
       - name: Banc d'essai HidHide
-        id: hidhide
-        if: inputs.banc || env.TRIAL == 'true'
+        if: inputs.banc
         continue-on-error: true
         timeout-minutes: 8
-        shell: bash
         env:
           ENJOYCON_BANC: "1"
-        run: |
-          set -o pipefail
-          cargo test --release --locked -- --ignored --nocapture --test-threads=1 bench_hidhide 2>&1 | tee banc-hidhide.log
-
-      - name: Journal de l'essai
-        if: always() && env.TRIAL == 'true'
-        shell: bash
-        run: |
-          emit() {
-            [ -f "$1" ] || return 0
-            sed 's/\x1b\[[0-9;]*m//g' "$1" | tr -d '\r' | grep -v -E '^\s*(Compiling|Downloaded|Downloading) ' | tail -c "$2" > extrait.txt || true
-            split -C 2800 extrait.txt extrait-
-            for part in extrait-*; do
-              [ -f "$part" ] || continue
-              text=$(cat "$part")
-              text="${text//\%/%25}"
-              text="${text//$'\n'/%0A}"
-              echo "::notice title=$1::$text"
-            done
-            rm -f extrait.txt extrait-*
-          }
-          echo "::notice title=Bilan::tests=${{ steps.tests.outcome }} pins=${{ steps.pins.outcome }} build=${{ steps.build.outcome }} vigembus=${{ steps.vigembus.outcome }} hidhide=${{ steps.hidhide.outcome }}"
-          emit tests.log 2800
-          emit pins.log 1400
-          emit build.log 1400
-
-      - name: Journal du banc d'essai
-        if: always() && env.TRIAL == 'true'
-        shell: bash
-        run: |
-          emit() {
-            [ -f "$1" ] || return 0
-            sed 's/\x1b\[[0-9;]*m//g' "$1" | tr -d '\r' | grep -v -E '^\s*(Compiling|Downloaded|Downloading) ' | tail -c "$2" > extrait.txt || true
-            split -C 2800 extrait.txt extrait-
-            for part in extrait-*; do
-              [ -f "$part" ] || continue
-              text=$(cat "$part")
-              text="${text//\%/%25}"
-              text="${text//$'\n'/%0A}"
-              echo "::notice title=$1::$text"
-            done
-            rm -f extrait.txt extrait-*
-          }
-          emit banc-vigembus.log 5600
-          emit banc-hidhide.log 14000
+        run: cargo test --release --locked -- --ignored --nocapture --test-threads=1 bench_hidhide

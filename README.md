@@ -17,7 +17,7 @@ Sans manette sous la main, le bouton « Voir la démo » (ou `EnJoycon.exe --dem
 
 Le jeu voit à la fois le Joy-Con d'origine et la manette virtuelle. La plupart des jeux n'écoutent que la manette Xbox, mais pas tous.
 
-Activez « Masquer les Joy-Con » : EnJoycon installe [HidHide](https://github.com/nefarius/HidHide) si besoin (Windows demande alors un redémarrage, une seule fois), puis cache les Joy-Con d'origine aux jeux tant qu'il est ouvert. À la fermeture, ils redeviennent visibles.
+Activez « Masquer les Joy-Con » : EnJoycon installe [HidHide](https://github.com/nefarius/HidHide) si besoin (il faut alors redémarrer Windows, une seule fois), puis cache les Joy-Con d'origine aux jeux tant qu'il est ouvert. À la fermeture, ils redeviennent visibles.
 
 - EnJoycon ne touche qu'aux manettes qu'il a masquées lui-même : vos réglages HidHide restent intacts.
 - Après un arrêt brutal (plantage, fin de tâche), les Joy-Con restent masqués. Relancez EnJoycon puis fermez-le normalement, ou désactivez l'option.
