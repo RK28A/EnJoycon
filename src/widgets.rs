@@ -124,7 +124,15 @@ pub fn switch(ui: &Ui, rect: Rect, id: Id, on: bool) -> bool {
     response.clicked()
 }
 
-pub fn toggle_row(ui: &Ui, rect: Rect, id: Id, on: bool, label: &str, hint: &str) -> bool {
+pub fn toggle_row(
+    ui: &Ui,
+    rect: Rect,
+    id: Id,
+    on: bool,
+    label: &str,
+    hint: &str,
+    alert: bool,
+) -> bool {
     let response = ui.interact(rect, id, Sense::click());
     if response.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -145,7 +153,7 @@ pub fn toggle_row(ui: &Ui, rect: Rect, id: Id, on: bool, label: &str, hint: &str
         Align2::LEFT_TOP,
         hint,
         theme::font(Weight::Medium, theme::CAPTION),
-        theme::MUTE,
+        if alert { theme::WARN } else { theme::MUTE },
     );
     response.clicked()
 }

@@ -1,8 +1,10 @@
 use crate::filter::{CalibrationOutcome, Profile, StickState, V2};
 use crate::gauge;
+use crate::hide::Shield;
 use crate::hub::{DeviceSnapshot, Hub, Snapshot, StickSnapshot};
 use crate::joycon::{Buttons, Kind};
 use crate::platform;
+use crate::setup::{Failure, Job, Step, Tool};
 use crate::theme::{self, Weight};
 use crate::vpad::DriverStatus;
 use crate::widgets::{self, Tone};
@@ -13,12 +15,12 @@ use eframe::egui::{
 use std::sync::Arc;
 use std::time::Duration;
 
-const DRIVER_URL: &str = "https://github.com/nefarius/ViGEmBus/releases/latest";
 const TRAVEL: f32 = 76.0;
 const DESIGN: egui::Vec2 = vec2(1120.0, 640.0);
 const CONSOLE_MAX: egui::Vec2 = vec2(1240.0, 720.0);
 const NOTICE_TIME: f64 = 4.0;
 const IDLE_KEY: f32 = 0.2;
+const ROW: f32 = 46.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Side {
@@ -167,7 +169,9 @@ impl eframe::App for EnJoyconApp {
         }
 
         let focused = ui.input(|i| i.focused);
+        let busy = self.snap.setup.iter().any(|j| matches!(j, Job::Running(_)));
         let wait = match (self.snap.devices.is_empty(), focused) {
+            (true, _) if busy => 100,
             (true, _) => 250,
             (false, true) => 16,
             (false, false) => 100,
@@ -531,14 +535,109 @@ struct Status {
     action: Option<(&'static str, Action, bool)>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Action {
     StartDemo,
     StopDemo,
-    InstallDriver,
+    Install(Tool),
+    OpenPage(Tool),
+}
+
+fn share(received: u64, total: Option<u64>) -> String {
+    let tenths = received / 100_000;
+    match total {
+        Some(total) if total > 0 => format!(" : {} %", (received * 100 / total).min(100)),
+        _ if tenths >= 100 => format!(" : {} Mo", tenths / 10),
+        _ if received > 0 => format!(" : {},{} Mo", tenths / 10, tenths % 10),
+        _ => String::new(),
+    }
+}
+
+fn driver_failure(failure: Failure) -> String {
+    match failure {
+        Failure::Network => {
+            "Téléchargement du pilote impossible. Vérifiez la connexion internet, puis réessayez."
+                .into()
+        }
+        Failure::Storage => {
+            "Impossible d'enregistrer l'installateur dans le dossier temporaire.".into()
+        }
+        Failure::Integrity => {
+            "Le fichier reçu ne correspond pas au pilote attendu. Rien n'a été installé.".into()
+        }
+        Failure::Refused => {
+            "Installation annulée. Windows a besoin de votre accord pour ajouter le pilote.".into()
+        }
+        Failure::Blocked => "Windows a refusé de lancer l'installateur du pilote.".into(),
+        Failure::Stalled => "L'installateur du pilote ne répond plus.".into(),
+        Failure::Installer(code) => {
+            format!("L'installateur du pilote a échoué (code {code}).")
+        }
+    }
+}
+
+fn driver_setup(job: Job) -> Option<Status> {
+    let tool = Tool::ViGEmBus;
+    let quiet = |text: String, alert: bool| Status {
+        text,
+        alert,
+        action: None,
+    };
+    match job {
+        Job::Idle => None,
+        Job::Running(Step::Downloading { received, total }) => Some(quiet(
+            format!(
+                "Téléchargement du pilote ViGEmBus{}.",
+                share(received, total)
+            ),
+            false,
+        )),
+        Job::Running(Step::Verifying) => {
+            Some(quiet("Vérification du fichier téléchargé.".into(), false))
+        }
+        Job::Running(Step::Consent) => Some(quiet(
+            "Installation du pilote ViGEmBus. Acceptez la demande de Windows pour continuer."
+                .into(),
+            false,
+        )),
+        Job::Running(Step::Installing) => Some(quiet(
+            "Installation du pilote ViGEmBus en cours. Encore quelques secondes.".into(),
+            false,
+        )),
+        Job::Failed { failure, attempts } => {
+            let retry = match failure {
+                Failure::Refused => true,
+                Failure::Network | Failure::Storage | Failure::Integrity => attempts < 2,
+                Failure::Blocked | Failure::Stalled | Failure::Installer(_) => false,
+            };
+            Some(Status {
+                text: driver_failure(failure),
+                alert: true,
+                action: Some(if retry {
+                    ("Réessayer", Action::Install(tool), true)
+                } else {
+                    ("Ouvrir la page", Action::OpenPage(tool), true)
+                }),
+            })
+        }
+        Job::Done { restart: true } => Some(quiet(
+            "Pilote installé. Redémarrez Windows pour l'activer.".into(),
+            true,
+        )),
+        Job::Done { restart: false } => Some(quiet(
+            "Pilote installé, mais Windows ne l'a pas encore démarré. Si cela dure, redémarrez l'ordinateur."
+                .into(),
+            true,
+        )),
+    }
 }
 
 fn status(snap: &Snapshot) -> Status {
+    let demo = |text: &str| Status {
+        text: text.into(),
+        alert: false,
+        action: Some(("Voir la démo", Action::StartDemo, true)),
+    };
     if snap.demo {
         return Status {
             text: "Démo : deux Joy-Con simulés qui driftent. Attrapez un stick à la souris, puis lâchez-le.".into(),
@@ -546,19 +645,25 @@ fn status(snap: &Snapshot) -> Status {
             action: Some(("Quitter la démo", Action::StopDemo, false)),
         };
     }
-    if snap.devices.is_empty() {
-        let text = if snap.supported {
-            "Aucune manette détectée. Appairez vos Joy-Con en Bluetooth, ils apparaîtront ici."
-        } else {
-            "Aperçu hors Windows : seule la démo fonctionne ici."
-        };
-        return Status {
-            text: text.into(),
-            alert: false,
-            action: Some(("Voir la démo", Action::StartDemo, true)),
-        };
+    if !snap.supported {
+        return demo("Aperçu hors Windows : seule la démo fonctionne ici.");
+    }
+    let job = snap.setup[Tool::ViGEmBus.index()];
+    if matches!(job, Job::Running(_)) || snap.driver == DriverStatus::Missing {
+        if let Some(status) = driver_setup(job) {
+            return status;
+        }
     }
     match &snap.driver {
+        DriverStatus::Missing => Status {
+            text: "Pilote ViGEmBus introuvable. Sans lui, la correction n'atteint pas vos jeux."
+                .into(),
+            alert: true,
+            action: Some(("Installer le pilote", Action::Install(Tool::ViGEmBus), true)),
+        },
+        _ if snap.devices.is_empty() => demo(
+            "Aucune manette détectée. Appairez vos Joy-Con en Bluetooth, ils apparaîtront ici.",
+        ),
         DriverStatus::Ready => {
             let pads = snap
                 .devices
@@ -583,13 +688,44 @@ fn status(snap: &Snapshot) -> Status {
             alert: true,
             action: None,
         },
-        DriverStatus::Missing => Status {
-            text: "Pilote ViGEmBus introuvable. Sans lui, la correction n'atteint pas vos jeux."
-                .into(),
-            alert: true,
-            action: Some(("Installer le pilote", Action::InstallDriver, true)),
-        },
     }
+}
+
+fn hide_failure(failure: Failure) -> String {
+    match failure {
+        Failure::Network => "Téléchargement impossible".into(),
+        Failure::Storage => "Écriture du fichier impossible".into(),
+        Failure::Integrity => "Fichier reçu non conforme".into(),
+        Failure::Refused => "Installation annulée".into(),
+        Failure::Blocked => "Lancement refusé par Windows".into(),
+        Failure::Stalled => "L'installateur ne répond plus".into(),
+        Failure::Installer(code) => format!("Installation échouée ({code})"),
+    }
+}
+
+fn hide_hint(snap: &Snapshot) -> (String, bool) {
+    let job = snap.setup[Tool::HidHide.index()];
+    let (text, alert) = match (job, snap.shield) {
+        (Job::Running(Step::Downloading { received, total }), _) => {
+            return (
+                format!("Téléchargement de HidHide{}", share(received, total)),
+                false,
+            )
+        }
+        (Job::Running(Step::Verifying), _) => ("Vérification du fichier", false),
+        (Job::Running(Step::Consent), _) => ("Acceptez la demande de Windows", false),
+        (Job::Running(Step::Installing), _) => ("Installation de HidHide en cours", false),
+        (_, Shield::Unavailable) => ("Disponible sous Windows", false),
+        (Job::Failed { failure, .. }, Shield::Absent) => return (hide_failure(failure), true),
+        (Job::Done { .. }, Shield::Absent) => ("Installé, mais introuvable", true),
+        (_, Shield::Absent) => ("Installe HidHide en un clic", false),
+        (_, Shield::Restart) => ("Redémarrez Windows pour l'activer", true),
+        (_, Shield::Idle) => ("Évite les doublons dans les jeux", false),
+        (_, Shield::Silent) => ("HidHide ne répond pas", true),
+        (_, Shield::Denied) => ("HidHide a refusé EnJoycon", true),
+        (_, Shield::Active(_)) => ("Joy-Con invisibles pour les jeux", false),
+    };
+    (text.to_owned(), alert)
 }
 
 fn profile_index(p: Profile) -> usize {
@@ -605,7 +741,7 @@ fn screen_panel(
     rect: Rect,
     snap: &Snapshot,
     slots: Slots,
-    hub: &Hub,
+    hub: &Arc<Hub>,
     view: usize,
     view_count: usize,
 ) -> Option<usize> {
@@ -668,7 +804,8 @@ fn screen_panel(
             match action {
                 Action::StartDemo => hub.set_demo(true),
                 Action::StopDemo => hub.set_demo(false),
-                Action::InstallDriver => platform::open(DRIVER_URL),
+                Action::Install(tool) => hub.install(tool),
+                Action::OpenPage(tool) => platform::open(tool.package().page),
             }
         }
     }
@@ -687,7 +824,7 @@ fn screen_panel(
     );
     y += 56.0;
 
-    let settings_height = 66.0 + 66.0 + 92.0 + 8.0 + 34.0;
+    let settings_height = 66.0 + 66.0 + 2.0 * ROW + 40.0;
     let settings_top = content.bottom() - settings_height;
     let strip = ((settings_top - 18.0 - y - 8.0) / 2.0).clamp(40.0, 140.0);
     for side in [Side::Left, Side::Right] {
@@ -799,54 +936,67 @@ fn screen_panel(
     y += 66.0;
 
     let half = content.width() / 2.0;
-    let toggles: [(&str, &str, &str, bool); 4] = [
+    let (hide_text, hide_alert) = hide_hint(snap);
+    let toggles: [(&str, &str, &str, bool, bool); 5] = [
         (
             "rebond",
             "Anti-rebond",
             "Ignore le rebond du stick lâché",
             settings.filter.anti_snapback,
+            false,
         ),
         (
             "lissage",
             "Lissage",
             "Adoucit un stick qui tremble",
             settings.filter.smoothing,
+            false,
         ),
         (
             "fusion",
             "Manette unique",
             "Réunit les Joy-Con gauche et droit",
             settings.merge_pair,
+            false,
         ),
         (
             "nintendo",
             "Boutons Nintendo",
             "A/B et X/Y comme sur la console",
             settings.nintendo_layout,
+            false,
+        ),
+        (
+            "masque",
+            "Masquer les Joy-Con",
+            &hide_text,
+            settings.hide_originals,
+            hide_alert,
         ),
     ];
-    for (i, (key, label, hint, on)) in toggles.into_iter().enumerate() {
+    for (i, (key, label, hint, on, alert)) in toggles.into_iter().enumerate() {
         let cell = Rect::from_min_size(
             pos2(
                 content.left() + half * (i % 2) as f32,
-                y + 46.0 * (i / 2) as f32,
+                y + ROW * (i / 2) as f32,
             ),
             vec2(half - 12.0, 40.0),
         );
-        if widgets::toggle_row(ui, cell, Id::unique(key), on, label, hint) {
-            hub.edit_settings(|s| match i {
-                0 => s.filter.anti_snapback = !on,
-                1 => s.filter.smoothing = !on,
-                2 => s.merge_pair = !on,
-                _ => s.nintendo_layout = !on,
-            });
+        if widgets::toggle_row(ui, cell, Id::unique(key), on, label, hint, alert) {
+            match i {
+                0 => hub.edit_settings(|s| s.filter.anti_snapback = !on),
+                1 => hub.edit_settings(|s| s.filter.smoothing = !on),
+                2 => hub.edit_settings(|s| s.merge_pair = !on),
+                3 => hub.edit_settings(|s| s.nintendo_layout = !on),
+                _ => hub.set_hide(!on),
+            }
         }
     }
-    y += 92.0 + 8.0;
+    y += 2.0 * ROW;
 
     let label = "Oublier l'apprentissage";
     let width = widgets::button_width(painter, label);
-    let forget = Rect::from_min_size(pos2(content.left(), y), vec2(width, 34.0));
+    let forget = Rect::from_min_size(pos2(content.left() + half, y + 3.0), vec2(width, 34.0));
     if widgets::button(
         ui,
         forget,
@@ -858,11 +1008,215 @@ fn screen_panel(
         hub.forget_all();
     }
     painter.text(
-        pos2(content.right(), y + 17.0),
+        pos2(content.right(), y + 20.0),
         Align2::RIGHT_CENTER,
         concat!("v", env!("CARGO_PKG_VERSION")),
         theme::font(Weight::Medium, theme::CAPTION),
         theme::MUTE,
     );
     picked
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FAILURES: [Failure; 7] = [
+        Failure::Network,
+        Failure::Storage,
+        Failure::Integrity,
+        Failure::Refused,
+        Failure::Blocked,
+        Failure::Stalled,
+        Failure::Installer(u32::MAX),
+    ];
+
+    fn windows() -> Snapshot {
+        Snapshot {
+            supported: true,
+            ..Snapshot::default()
+        }
+    }
+
+    fn action(snap: &Snapshot) -> Option<(&'static str, Action)> {
+        status(snap).action.map(|a| (a.0, a.1))
+    }
+
+    #[test]
+    fn a_missing_driver_is_offered_first() {
+        let snap = windows();
+        assert!(status(&snap).alert);
+        assert_eq!(
+            action(&snap),
+            Some(("Installer le pilote", Action::Install(Tool::ViGEmBus)))
+        );
+    }
+
+    #[test]
+    fn the_driver_install_is_narrated_step_by_step() {
+        let mut snap = windows();
+        let job = Tool::ViGEmBus.index();
+        snap.setup[job] = Job::Running(Step::Downloading {
+            received: 1_050_000,
+            total: Some(4_200_000),
+        });
+        assert_eq!(
+            status(&snap).text,
+            "Téléchargement du pilote ViGEmBus : 25 %."
+        );
+        assert_eq!(action(&snap), None);
+        snap.setup[job] = Job::Running(Step::Downloading {
+            received: 1_300_000,
+            total: None,
+        });
+        assert_eq!(
+            status(&snap).text,
+            "Téléchargement du pilote ViGEmBus : 1,3 Mo."
+        );
+        snap.setup[job] = Job::Running(Step::Downloading {
+            received: 0,
+            total: None,
+        });
+        assert_eq!(status(&snap).text, "Téléchargement du pilote ViGEmBus.");
+        snap.setup[job] = Job::Running(Step::Consent);
+        assert!(status(&snap)
+            .text
+            .contains("Acceptez la demande de Windows"));
+        assert_eq!(action(&snap), None);
+        snap.setup[job] = Job::Running(Step::Installing);
+        assert!(status(&snap).text.contains("en cours"));
+        assert_eq!(action(&snap), None);
+    }
+
+    #[test]
+    fn failures_offer_a_retry_then_the_manual_page() {
+        let mut snap = windows();
+        let job = Tool::ViGEmBus.index();
+        let retry = Some(("Réessayer", Action::Install(Tool::ViGEmBus)));
+        let page = Some(("Ouvrir la page", Action::OpenPage(Tool::ViGEmBus)));
+        let cases = [
+            (Failure::Network, 1, retry),
+            (Failure::Network, 2, page),
+            (Failure::Integrity, 1, retry),
+            (Failure::Refused, 9, retry),
+            (Failure::Blocked, 1, page),
+            (Failure::Installer(1603), 1, page),
+        ];
+        for (failure, attempts, expected) in cases {
+            snap.setup[job] = Job::Failed { failure, attempts };
+            assert!(status(&snap).alert);
+            assert_eq!(action(&snap), expected, "{failure:?}");
+        }
+        assert!(status(&snap).text.contains("1603"));
+        for failure in FAILURES {
+            assert!(driver_failure(failure).chars().count() <= 90);
+        }
+    }
+
+    #[test]
+    fn a_ready_driver_gives_way_to_the_usual_guidance() {
+        let mut snap = windows();
+        snap.driver = DriverStatus::Ready;
+        snap.setup[Tool::ViGEmBus.index()] = Job::Done { restart: false };
+        assert!(!status(&snap).alert);
+        assert_eq!(action(&snap), Some(("Voir la démo", Action::StartDemo)));
+
+        snap.driver = DriverStatus::Missing;
+        assert!(status(&snap).text.starts_with("Pilote installé"));
+        assert_eq!(action(&snap), None);
+
+        snap.supported = false;
+        assert_eq!(action(&snap), Some(("Voir la démo", Action::StartDemo)));
+        snap.demo = true;
+        assert_eq!(action(&snap), Some(("Quitter la démo", Action::StopDemo)));
+    }
+
+    #[test]
+    fn hide_hints_fit_their_cell_in_every_state() {
+        let mut jobs = vec![
+            Job::Idle,
+            Job::Running(Step::Downloading {
+                received: 0,
+                total: None,
+            }),
+            Job::Running(Step::Downloading {
+                received: 6_900_000,
+                total: Some(6_900_000),
+            }),
+            Job::Running(Step::Downloading {
+                received: 9_990_000,
+                total: None,
+            }),
+            Job::Running(Step::Downloading {
+                received: 99_990_000,
+                total: None,
+            }),
+            Job::Running(Step::Downloading {
+                received: 268_435_456,
+                total: None,
+            }),
+            Job::Running(Step::Verifying),
+            Job::Running(Step::Consent),
+            Job::Running(Step::Installing),
+            Job::Done { restart: true },
+        ];
+        jobs.extend(FAILURES.map(|failure| Job::Failed {
+            failure,
+            attempts: 1,
+        }));
+        let shields = [
+            Shield::Unavailable,
+            Shield::Absent,
+            Shield::Idle,
+            Shield::Restart,
+            Shield::Silent,
+            Shield::Denied,
+            Shield::Active(2),
+        ];
+        for job in jobs {
+            for shield in shields {
+                let mut snap = windows();
+                snap.setup[Tool::HidHide.index()] = job;
+                snap.shield = shield;
+                let (text, _) = hide_hint(&snap);
+                let length = text.chars().count();
+                assert!((1..=34).contains(&length), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn hide_hints_say_what_comes_next() {
+        let mut snap = windows();
+        let job = Tool::HidHide.index();
+        snap.shield = Shield::Absent;
+        assert_eq!(
+            hide_hint(&snap),
+            ("Installe HidHide en un clic".to_owned(), false)
+        );
+        snap.setup[job] = Job::Running(Step::Downloading {
+            received: 3_450_000,
+            total: Some(6_900_000),
+        });
+        assert_eq!(
+            hide_hint(&snap),
+            ("Téléchargement de HidHide : 50 %".to_owned(), false)
+        );
+        snap.setup[job] = Job::Failed {
+            failure: Failure::Refused,
+            attempts: 1,
+        };
+        assert_eq!(hide_hint(&snap), ("Installation annulée".to_owned(), true));
+        snap.setup[job] = Job::Done { restart: true };
+        snap.shield = Shield::Restart;
+        assert_eq!(
+            hide_hint(&snap),
+            ("Redémarrez Windows pour l'activer".to_owned(), true)
+        );
+        snap.shield = Shield::Active(2);
+        assert_eq!(
+            hide_hint(&snap),
+            ("Joy-Con invisibles pour les jeux".to_owned(), false)
+        );
+    }
 }

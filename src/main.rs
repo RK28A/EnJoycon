@@ -10,14 +10,18 @@ mod filter;
 mod gauge;
 #[cfg(windows)]
 mod hid;
+mod hide;
 mod hub;
 mod joycon;
 mod platform;
+mod setup;
 mod sim;
 mod theme;
 mod vpad;
 mod widgets;
 
+#[cfg(all(test, windows))]
+mod bench_tests;
 #[cfg(test)]
 mod filter_tests;
 

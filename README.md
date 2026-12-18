@@ -6,19 +6,27 @@ Un seul `.exe` pour Windows qui annule le drift des Joy-Con. Il lit les sticks, 
 
 ## Installer
 
-1. Installez le pilote [ViGEmBus](https://github.com/nefarius/ViGEmBus/releases/latest). C'est lui qui crée la manette virtuelle.
-2. Appairez vos Joy-Con dans le Bluetooth de Windows (bouton de synchro maintenu jusqu'au défilement des lumières). Une manette Pro fonctionne aussi, en Bluetooth ou en USB.
-3. Téléchargez `EnJoycon.exe` depuis la page [Releases](../../releases) et lancez-le. Rien d'autre à installer.
+1. Appairez vos Joy-Con dans le Bluetooth de Windows (bouton de synchro maintenu jusqu'au défilement des lumières). Une manette Pro fonctionne aussi, en Bluetooth ou en USB.
+2. Téléchargez `EnJoycon.exe` depuis la page [Releases](../../releases) et lancez-le. L'exe n'est pas signé : si SmartScreen s'interpose, choisissez « Informations complémentaires », puis « Exécuter quand même ».
+3. Au premier lancement, cliquez sur « Installer le pilote ». EnJoycon télécharge [ViGEmBus](https://github.com/nefarius/ViGEmBus), le pilote qui crée la manette virtuelle, puis Windows vous demande votre accord.
 4. Dans vos jeux, utilisez la manette « Xbox 360 » qui vient d'apparaître. Gardez EnJoycon ouvert, même réduit.
 
 Sans manette sous la main, le bouton « Voir la démo » (ou `EnJoycon.exe --demo`) simule deux Joy-Con qui driftent : attrapez un stick à la souris, puis lâchez-le.
 
 ## Éviter les entrées en double
 
-Le jeu voit à la fois le Joy-Con d'origine et la manette virtuelle. La plupart des jeux n'écoutent que la manette Xbox, mais pas tous :
+Le jeu voit à la fois le Joy-Con d'origine et la manette virtuelle. La plupart des jeux n'écoutent que la manette Xbox, mais pas tous.
 
-- Steam : désactivez Steam Input pour les manettes Switch (Paramètres, Manette).
-- Autres cas : masquez les Joy-Con avec [HidHide](https://github.com/nefarius/HidHide/releases/latest).
+Activez « Masquer les Joy-Con » : EnJoycon installe [HidHide](https://github.com/nefarius/HidHide) si besoin (Windows demande alors un redémarrage, une seule fois), puis cache les Joy-Con d'origine aux jeux tant qu'il est ouvert. À la fermeture, ils redeviennent visibles.
+
+- EnJoycon ne touche qu'aux manettes qu'il a masquées lui-même : vos réglages HidHide restent intacts.
+- Après un arrêt brutal (plantage, fin de tâche), les Joy-Con restent masqués. Relancez EnJoycon puis fermez-le normalement, ou désactivez l'option.
+- Si l'option indique que HidHide ne répond pas, fermez sa fenêtre de configuration : HidHide n'accepte qu'un programme à la fois.
+- Sans HidHide, dans Steam : désactivez Steam Input pour les manettes Switch (Paramètres, Manette).
+
+## Ce qu'EnJoycon installe
+
+Rien sans votre accord. Les deux pilotes viennent des pages officielles de Nefarius (ViGEmBus 1.22.0, HidHide 1.5.230). EnJoycon télécharge l'installateur, vérifie son empreinte SHA-256, puis laisse Windows vous demander confirmation. Un fichier qui ne correspond pas n'est jamais lancé. Pour retirer un pilote : Paramètres de Windows, Applications.
 
 ## Comment le stick lâché est reconnu
 
@@ -41,13 +49,14 @@ Tant que le stick est jugé lâché, la sortie vaut exactement zéro et le point
 | Lissage | Adoucit un stick bruité, sans toucher aux sticks sains. |
 | Manette unique | Réunit Joy-Con gauche et droit en une seule manette. Sinon, chacun devient une manette tenue à l'horizontale. |
 | Boutons Nintendo | A/B et X/Y gardent leur étiquette au lieu de leur position. |
+| Masquer les Joy-Con | Cache les Joy-Con d'origine aux jeux pendant qu'EnJoycon est ouvert. Installe HidHide au besoin. |
 | Recentrer | Réapprend tout de suite le repos d'un stick, sans y toucher pendant une demi-seconde. |
 
 Les réglages et l'apprentissage sont enregistrés dans `%APPDATA%\EnJoycon\config.json`. EnJoycon ne modifie jamais la mémoire des manettes.
 
 ## État du projet
 
-Première version. Le filtre est validé par simulation (35 tests automatiques, dont des parties aléatoires sur des sticks bruités, collants ou à faux contacts). Les essais sur de vraies manettes restent à faire : les retours sont bienvenus. Les Joy-Con de la Switch 2 ne sont pas pris en charge.
+Première version. Le filtre est validé par simulation (parties aléatoires sur des sticks bruités, collants ou à faux contacts) et l'ensemble compte une soixantaine de tests automatiques. À chaque release, le workflow télécharge les deux installateurs sur une machine Windows et contrôle leur empreinte. Les essais sur de vraies manettes restent à faire : les retours sont bienvenus. Les Joy-Con de la Switch 2 ne sont pas pris en charge.
 
 ## Compiler
 
@@ -63,12 +72,13 @@ cargo build --release
 cargo run -- --demo
 ```
 
-Pour publier une version : mettez à jour `version` dans `Cargo.toml`, puis poussez un tag du même nom (`v0.1.0`). Le workflow `Release` compile `EnJoycon.exe` sous Windows et l'attache à la release GitHub. Il peut aussi être lancé à la main depuis l'onglet Actions.
+Pour publier une version : mettez à jour `version` dans `Cargo.toml`, puis créez une release GitHub dont le tag porte le même nom (`v0.1.0`). Le workflow `Release` compile `EnJoycon.exe` sous Windows et l'attache à la release. Pousser le tag seul fonctionne aussi.
 
 ## Crédits
 
 - Protocole des manettes : [Nintendo Switch Reverse Engineering](https://github.com/dekuNukem/Nintendo_Switch_Reverse_Engineering).
-- Manette virtuelle : [ViGEmBus](https://github.com/nefarius/ViGEmBus).
+- Manette virtuelle : [ViGEmBus](https://github.com/nefarius/ViGEmBus), sous licence BSD-3-Clause.
+- Masquage des Joy-Con : [HidHide](https://github.com/nefarius/HidHide), sous licence MIT.
 - Police : M PLUS Rounded 1c, sous licence SIL Open Font License (voir `assets/fonts/OFL.txt`).
 
-EnJoycon n'est pas affilié à Nintendo.
+EnJoycon ne redistribue pas ces pilotes : il télécharge leurs installateurs officiels. Il n'est pas affilié à Nintendo.

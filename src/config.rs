@@ -9,6 +9,7 @@ pub struct Settings {
     pub filter: FilterSettings,
     pub merge_pair: bool,
     pub nintendo_layout: bool,
+    pub hide_originals: bool,
 }
 
 impl Default for Settings {
@@ -17,6 +18,7 @@ impl Default for Settings {
             filter: FilterSettings::default(),
             merge_pair: true,
             nintendo_layout: false,
+            hide_originals: false,
         }
     }
 }
@@ -33,6 +35,8 @@ pub struct LearnedDevice {
 pub struct Config {
     pub settings: Settings,
     pub learned: BTreeMap<String, LearnedDevice>,
+    pub hidden: Vec<String>,
+    pub hidhide_installed: Option<u64>,
 }
 
 pub fn data_dir() -> Option<PathBuf> {

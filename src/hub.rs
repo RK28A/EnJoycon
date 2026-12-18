@@ -1,19 +1,24 @@
 use crate::config::{Config, LearnedDevice, Settings};
 use crate::filter::{CalibrationOutcome, DriftFilter, StickView, V2};
+use crate::hide::{self, Hider, Shield};
 use crate::joycon::{Buttons, Kind};
+use crate::platform::{self, HidHideCli};
+use crate::setup::{self, Backend, Failure, Job, Step, Tool};
 use crate::sim::{SimPlayer, SimStick};
 use crate::vpad::{self, Driver, DriverStatus, PadState, Part, Role, VirtualPad};
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const TRACE_LEN: usize = 900;
 pub const MAX_PADS: usize = 4;
 const STALE_AFTER: f64 = 0.3;
 const SCAN_EVERY: Duration = Duration::from_millis(2000);
 const DRIVER_RETRY: Duration = Duration::from_millis(3000);
+const SHIELD_RETRY: Duration = Duration::from_secs(10);
 const SAVE_DELAY: Duration = Duration::from_millis(1500);
 const LEARN_PUBLISH: f64 = 20.0;
 const TICK: Duration = Duration::from_millis(250);
@@ -22,6 +27,26 @@ const DEMO_PAUSE: f64 = 3.0;
 
 pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn restarted_since(at: u64) -> bool {
+    let now = unix_now();
+    at > now || platform::uptime().is_none_or(|up| now.saturating_sub(up.as_secs()) > at)
+}
+
+fn staging_dir() -> PathBuf {
+    let name = if cfg!(test) {
+        format!("EnJoycon-essai-{}", std::process::id())
+    } else {
+        "EnJoycon".to_owned()
+    };
+    std::env::temp_dir().join(name)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -53,6 +78,7 @@ pub trait Scanner: Send {
 pub struct DeviceInfo {
     pub kind: Kind,
     pub key: String,
+    pub instance: Option<String>,
     pub wired: bool,
     pub simulated: bool,
     pub body: [u8; 3],
@@ -93,6 +119,8 @@ pub struct Snapshot {
     pub now: f64,
     pub settings: Settings,
     pub driver: DriverStatus,
+    pub setup: [Job; Tool::COUNT],
+    pub shield: Shield,
     pub demo: bool,
     pub supported: bool,
     pub devices: Vec<DeviceSnapshot>,
@@ -104,6 +132,8 @@ impl Default for Snapshot {
             now: 0.0,
             settings: Settings::default(),
             driver: DriverStatus::Missing,
+            setup: [Job::Idle; Tool::COUNT],
+            shield: Shield::Unavailable,
             demo: false,
             supported: false,
             devices: Vec::new(),
@@ -221,15 +251,21 @@ impl PadSlot {
 struct State {
     settings: Settings,
     learned: BTreeMap<String, LearnedDevice>,
+    hidden: Vec<String>,
+    hidhide_installed: Option<u64>,
     devices: Vec<Arc<Device>>,
     driver: DriverStatus,
+    setup: [Job; Tool::COUNT],
+    shield: Shield,
     demo: bool,
     reassign: bool,
+    recheck: bool,
     dirty: Option<Instant>,
 }
 
 pub struct Hub {
     epoch: Instant,
+    backend: Arc<dyn Backend + Send + Sync>,
     state: Mutex<State>,
     wake: Condvar,
     settings_rev: AtomicU64,
@@ -265,15 +301,29 @@ pub fn plan(devices: &[(u64, Kind)], merge: bool) -> Vec<Vec<(u64, Role)>> {
 
 impl Hub {
     pub fn start(config: Config, scanner: Option<Box<dyn Scanner>>) -> Arc<Hub> {
+        Self::start_with(config, scanner, Arc::new(platform::System))
+    }
+
+    pub fn start_with(
+        config: Config,
+        scanner: Option<Box<dyn Scanner>>,
+        backend: Arc<dyn Backend + Send + Sync>,
+    ) -> Arc<Hub> {
         let hub = Arc::new(Hub {
             epoch: Instant::now(),
+            backend,
             state: Mutex::new(State {
                 settings: config.settings,
                 learned: config.learned,
+                hidden: config.hidden,
+                hidhide_installed: config.hidhide_installed,
                 devices: Vec::new(),
                 driver: DriverStatus::Missing,
+                setup: [Job::Idle; Tool::COUNT],
+                shield: Shield::Unavailable,
                 demo: false,
                 reassign: false,
+                recheck: false,
                 dirty: None,
             }),
             wake: Condvar::new(),
@@ -315,6 +365,9 @@ impl Hub {
         if st.settings.merge_pair != before.merge_pair {
             st.reassign = true;
         }
+        if st.settings.hide_originals != before.hide_originals {
+            st.recheck = true;
+        }
         st.dirty.get_or_insert_with(Instant::now);
         drop(st);
         self.settings_rev.fetch_add(1, Ordering::Release);
@@ -350,6 +403,68 @@ impl Hub {
         }
     }
 
+    pub fn install(self: &Arc<Self>, tool: Tool) {
+        let attempts = {
+            let mut st = lock(&self.state);
+            let job = &mut st.setup[tool.index()];
+            let attempts = match *job {
+                Job::Running(_) => return,
+                Job::Failed { attempts, .. } => attempts,
+                _ => 0,
+            };
+            *job = Job::Running(Step::Downloading {
+                received: 0,
+                total: None,
+            });
+            attempts
+        };
+        let hub = self.clone();
+        let work = move || {
+            let outcome = setup::run(tool.package(), &staging_dir(), &*hub.backend, &mut |step| {
+                lock(&hub.state).setup[tool.index()] = Job::Running(step);
+            });
+            hub.installed(tool, outcome.map_err(|e| e.failure), attempts);
+        };
+        let spawned = thread::Builder::new()
+            .name("installation".into())
+            .spawn(work);
+        if spawned.is_err() {
+            self.installed(tool, Err(Failure::Blocked), attempts);
+        }
+    }
+
+    fn installed(&self, tool: Tool, outcome: Result<bool, Failure>, attempts: u8) {
+        let mut st = lock(&self.state);
+        st.setup[tool.index()] = match outcome {
+            Ok(restart) => Job::Done { restart },
+            Err(failure) => Job::Failed {
+                failure,
+                attempts: attempts.saturating_add(1),
+            },
+        };
+        if tool == Tool::HidHide {
+            match outcome {
+                Ok(_) => st.hidhide_installed = Some(unix_now()),
+                Err(_) => st.settings.hide_originals = false,
+            }
+            st.dirty.get_or_insert_with(Instant::now);
+        }
+        st.recheck = true;
+        drop(st);
+        self.settings_rev.fetch_add(1, Ordering::Release);
+        self.wake.notify_all();
+    }
+
+    pub fn set_hide(self: &Arc<Self>, on: bool) {
+        if !self.supported.load(Ordering::Relaxed) {
+            return;
+        }
+        if on && lock(&self.state).shield == Shield::Absent {
+            self.install(Tool::HidHide);
+        }
+        self.edit_settings(|s| s.hide_originals = on);
+    }
+
     pub fn set_demo(&self, on: bool) {
         let mut st = lock(&self.state);
         if st.demo != on {
@@ -364,6 +479,8 @@ impl Hub {
             let st = lock(&self.state);
             into.settings = st.settings;
             into.driver = st.driver.clone();
+            into.setup = st.setup;
+            into.shield = st.shield;
             into.demo = st.demo;
             st.devices.clone()
         };
@@ -435,6 +552,8 @@ impl Hub {
             Config {
                 settings: st.settings,
                 learned: st.learned.clone(),
+                hidden: st.hidden.clone(),
+                hidhide_installed: st.hidhide_installed,
             }
         };
         let _ = config.save();
@@ -653,6 +772,9 @@ impl Hub {
 
     fn coordinate(self: Arc<Self>, mut scanner: Option<Box<dyn Scanner>>) {
         let mut driver = Driver::new();
+        let mut hider: Option<Hider<HidHideCli>> = None;
+        let mut shield = Shield::Unavailable;
+        let mut shield_checked: Option<Instant> = None;
         let mut scanned: Option<Instant> = None;
         let mut driver_checked = Instant::now();
         let mut demo_running = false;
@@ -661,7 +783,7 @@ impl Hub {
         loop {
             {
                 let st = lock(&self.state);
-                let idle = !st.reassign && st.demo == demo_running;
+                let idle = !st.reassign && !st.recheck && st.demo == demo_running;
                 if idle && !self.stopping() {
                     let _ = self.wake.wait_timeout(st, TICK);
                 }
@@ -669,8 +791,11 @@ impl Hub {
             if self.stopping() {
                 break;
             }
+            let recheck = std::mem::take(&mut lock(&self.state).recheck);
 
-            if driver.status() != DriverStatus::Ready && driver_checked.elapsed() >= DRIVER_RETRY {
+            if driver.status() != DriverStatus::Ready
+                && (recheck || driver_checked.elapsed() >= DRIVER_RETRY)
+            {
                 driver_checked = Instant::now();
                 driver.refresh();
                 if driver.status() == DriverStatus::Ready {
@@ -691,6 +816,7 @@ impl Hub {
                 (st.devices.clone(), st.settings, st.demo, reassign, st.dirty)
             };
 
+            let changed = reassign;
             let real = devices.iter().any(|d| !d.info.simulated);
             if wants_demo && real {
                 lock(&self.state).demo = false;
@@ -725,6 +851,14 @@ impl Hub {
                 let mut st = lock(&self.state);
                 st.driver = driver.status();
             }
+            let patience = match shield {
+                Shield::Silent | Shield::Denied => SHIELD_RETRY,
+                _ => DRIVER_RETRY,
+            };
+            if recheck || changed || shield_checked.is_none_or(|at| at.elapsed() >= patience) {
+                shield_checked = Some(Instant::now());
+                shield = self.shield(&mut hider, &devices);
+            }
             if dirty.is_some_and(|since| since.elapsed() >= SAVE_DELAY) {
                 self.save();
             }
@@ -734,6 +868,69 @@ impl Hub {
         for dev in &devices {
             dev.stop.store(true, Ordering::Relaxed);
         }
+        if let Some(hider) = hider.as_mut() {
+            hider.release(&[]);
+        }
+    }
+
+    fn shield(&self, hider: &mut Option<Hider<HidHideCli>>, devices: &[Arc<Device>]) -> Shield {
+        if !self.supported.load(Ordering::Relaxed) {
+            return Shield::Unavailable;
+        }
+        let (enabled, mut known, installed) = {
+            let st = lock(&self.state);
+            if matches!(st.setup[Tool::HidHide.index()], Job::Running(_)) {
+                return st.shield;
+            }
+            (
+                st.settings.hide_originals,
+                st.hidden.clone(),
+                st.hidhide_installed,
+            )
+        };
+        let before = known.clone();
+        let cli = platform::hidhide_cli();
+        let due = installed.is_some_and(|at| !restarted_since(at));
+        let pending = if cli.is_some() && !due {
+            None
+        } else {
+            installed
+        };
+        let present: Vec<String> = devices
+            .iter()
+            .filter(|d| !d.info.simulated)
+            .filter_map(|d| d.info.instance.clone())
+            .collect();
+        let shield = hide::guard(
+            hider,
+            cli.map(|path| move || Hider::new(HidHideCli(path), platform::executable())),
+            enabled,
+            due,
+            &mut known,
+            &present,
+        );
+
+        let mut st = lock(&self.state);
+        st.shield = shield;
+        if known != before {
+            st.hidden = known;
+            st.dirty.get_or_insert_with(Instant::now);
+        }
+        if pending != installed {
+            st.hidhide_installed = pending;
+            st.dirty.get_or_insert_with(Instant::now);
+        }
+        let installing = matches!(
+            st.setup[Tool::HidHide.index()],
+            Job::Running(_) | Job::Done { .. }
+        );
+        if shield == Shield::Absent && st.settings.hide_originals && !installing {
+            st.settings.hide_originals = false;
+            st.dirty.get_or_insert_with(Instant::now);
+            drop(st);
+            self.settings_rev.fetch_add(1, Ordering::Release);
+        }
+        shield
     }
 
     fn assign(&self, devices: &[Arc<Device>], merge: bool, driver: &mut Driver) {
@@ -804,6 +1001,7 @@ impl Hub {
                 let info = DeviceInfo {
                     kind,
                     key: String::new(),
+                    instance: None,
                     wired: false,
                     simulated: true,
                     body: kind.default_body(),
@@ -893,6 +1091,87 @@ impl Source for DemoSource {
 mod tests {
     use super::*;
     use crate::filter::StickState;
+    use crate::setup::{Fault, Launch};
+    use std::path::Path;
+    use std::sync::atomic::AtomicU32;
+
+    #[derive(Default)]
+    struct Tampered {
+        launches: AtomicU32,
+    }
+
+    impl Backend for Tampered {
+        fn download(
+            &self,
+            _url: &str,
+            dest: &Path,
+            progress: &mut dyn FnMut(u64, Option<u64>),
+        ) -> Result<(), Fault> {
+            std::fs::write(dest, b"pas le bon fichier")
+                .map_err(|e| Fault::Storage(e.to_string()))?;
+            progress(18, Some(18));
+            Ok(())
+        }
+
+        fn launch(
+            &self,
+            _file: &Path,
+            _args: &str,
+            _started: &mut dyn FnMut(),
+        ) -> Result<u32, Launch> {
+            self.launches.fetch_add(1, Ordering::Relaxed);
+            Ok(0)
+        }
+    }
+
+    fn settled(hub: &Hub, tool: Tool) -> Job {
+        let mut snap = Snapshot::default();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            hub.snapshot(&mut snap);
+            let job = snap.setup[tool.index()];
+            if !matches!(job, Job::Running(_)) || Instant::now() > deadline {
+                return job;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn a_download_that_does_not_match_its_pin_is_never_launched() {
+        let backend = Arc::new(Tampered::default());
+        let hub = Hub::start_with(Config::default(), None, backend.clone());
+        for attempts in 1..=2 {
+            hub.install(Tool::ViGEmBus);
+            assert_eq!(
+                settled(&hub, Tool::ViGEmBus),
+                Job::Failed {
+                    failure: Failure::Integrity,
+                    attempts
+                }
+            );
+        }
+        hub.edit_settings(|s| s.hide_originals = true);
+        hub.install(Tool::HidHide);
+        assert_eq!(
+            settled(&hub, Tool::HidHide),
+            Job::Failed {
+                failure: Failure::Integrity,
+                attempts: 1
+            }
+        );
+        assert!(!hub.settings().hide_originals);
+        assert_eq!(backend.launches.load(Ordering::Relaxed), 0);
+        assert!(!staging_dir().join(Tool::ViGEmBus.package().file).exists());
+
+        hub.set_hide(true);
+        assert!(!hub.settings().hide_originals);
+        let mut snap = Snapshot::default();
+        hub.snapshot(&mut snap);
+        assert_eq!(snap.shield, Shield::Unavailable);
+        hub.shutdown();
+        let _ = std::fs::remove_dir_all(staging_dir());
+    }
 
     #[test]
     fn pairs_joycons_and_keeps_leftovers_solo() {

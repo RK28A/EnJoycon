@@ -19,7 +19,7 @@ concurrency:
 jobs:
   exe:
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       TAG: ${{ github.event.inputs.tag || github.ref_name }}
       CARGO_TERM_COLOR: always
@@ -43,6 +43,9 @@ jobs:
       - name: Tests
         run: cargo test --release --locked
 
+      - name: Vérifier les installateurs épinglés
+        run: cargo test --release --locked -- --ignored --nocapture pinned
+
       - name: Compiler
         run: cargo build --release --locked
 
@@ -60,3 +63,17 @@ jobs:
               --title "EnJoycon $TAG" \
               --generate-notes
           fi
+
+      - name: Banc d'essai ViGEmBus
+        continue-on-error: true
+        timeout-minutes: 8
+        env:
+          ENJOYCON_BANC: "1"
+        run: cargo test --release --locked -- --ignored --nocapture --test-threads=1 bench_vigembus
+
+      - name: Banc d'essai HidHide
+        continue-on-error: true
+        timeout-minutes: 8
+        env:
+          ENJOYCON_BANC: "1"
+        run: cargo test --release --locked -- --ignored --nocapture --test-threads=1 bench_hidhide

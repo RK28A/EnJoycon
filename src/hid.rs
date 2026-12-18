@@ -1,5 +1,6 @@
 use crate::hub::{lock, DeviceInfo, Frame, Hub, Poll, Scanner, Source};
 use crate::joycon::{self, Calibration, Kind};
+use crate::platform;
 use hidapi::{BusType, HidApi, HidDevice};
 use std::collections::HashMap;
 use std::ffi::CString;
@@ -79,7 +80,8 @@ impl Scanner for HidScanner {
                     lock(&sessions).insert(path, Session::Until(now + RETRY_FAILED));
                 }
                 Ok(dev) => hub.spawn("manette", move |hub| {
-                    let wait = match HidSource::connect(dev, kind, wired, serial) {
+                    let instance = path.to_str().ok().and_then(platform::instance_id);
+                    let wait = match HidSource::connect(dev, kind, wired, serial, instance) {
                         Some((info, source)) => {
                             hub.run_device(info, Box::new(source));
                             RETRY_CLOSED
@@ -110,6 +112,7 @@ impl HidSource {
         kind: Kind,
         wired: bool,
         serial: Option<String>,
+        instance: Option<String>,
     ) -> Option<(DeviceInfo, Self)> {
         let mut source = Self {
             dev,
@@ -156,6 +159,7 @@ impl HidSource {
         let info = DeviceInfo {
             kind,
             key,
+            instance,
             wired,
             simulated: false,
             body: joycon::body_color(colors.as_deref(), kind),
