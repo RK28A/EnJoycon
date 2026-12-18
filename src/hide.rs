@@ -346,10 +346,9 @@ mod tests {
     use super::*;
 
     const EXE: &str = r"C:\Jeux\EnJoycon.exe";
-    const LEFT: &str =
-        r"HID\{00001124-0000-1000-8000-00805F9B34FB}_VID&0002057E_PID&2006\8&2C4E5D7&2&0000";
-    const RIGHT: &str =
-        r"HID\{00001124-0000-1000-8000-00805F9B34FB}_VID&0002057E_PID&2007\8&11AA22B&3&0000";
+    const FIRST: &str =
+        r"HID\{00001124-0000-1000-8000-00805F9B34FB}_VID&0002045E_PID&02E0\8&2C4E5D7&2&0000";
+    const SECOND: &str = r"HID\VID_045E&PID_0B12&IG_00\8&11AA22B&3&0000";
 
     #[derive(Default)]
     struct Fake {
@@ -448,7 +447,7 @@ mod tests {
     fn hides_only_once_the_app_is_allowed() {
         let mut h = hider();
         let mut memo = Ledger::default();
-        let shield = h.sync(true, &mut memo, &ids(&[LEFT]));
+        let shield = h.sync(true, &mut memo, &ids(&[FIRST]));
         assert_eq!(shield, Shield::Active(1));
         assert_eq!(
             h.cli.tail(0),
@@ -459,23 +458,23 @@ mod tests {
                 format!("--app-reg {EXE}"),
                 "--app-list".to_owned(),
                 "--dev-list".to_owned(),
-                format!("--dev-hide {LEFT}"),
+                format!("--dev-hide {FIRST}"),
                 "--cloak-on".to_owned(),
             ]
         );
-        assert_eq!(h.cli.hidden, ids(&[LEFT]));
+        assert_eq!(h.cli.hidden, ids(&[FIRST]));
         assert!(h.cli.cloak);
-        assert_eq!(memo, ledger(&[LEFT], true));
+        assert_eq!(memo, ledger(&[FIRST], true));
     }
 
     #[test]
     fn a_later_session_does_not_register_or_hide_twice() {
         let mut h = hider();
         h.cli.apps = ids(&[EXE]);
-        h.cli.hidden = ids(&[LEFT]);
+        h.cli.hidden = ids(&[FIRST]);
         h.cli.cloak = true;
-        let mut memo = ledger(&[LEFT], false);
-        assert_eq!(h.sync(true, &mut memo, &ids(&[LEFT])), Shield::Active(1));
+        let mut memo = ledger(&[FIRST], false);
+        assert_eq!(h.sync(true, &mut memo, &ids(&[FIRST])), Shield::Active(1));
         assert_eq!(
             h.cli.tail(0),
             vec!["--cloak-state", "--inv-state", "--app-list", "--dev-list"]
@@ -483,7 +482,7 @@ mod tests {
         assert!(h.release(&mut memo));
         assert!(h.cli.hidden.is_empty());
         assert!(h.cli.cloak);
-        assert_eq!(memo, ledger(&[LEFT], false));
+        assert_eq!(memo, ledger(&[FIRST], false));
     }
 
     #[test]
@@ -491,14 +490,14 @@ mod tests {
         let mut h = hider();
         h.cli.deaf = true;
         let mut memo = Ledger::default();
-        assert_eq!(h.sync(true, &mut memo, &ids(&[LEFT])), Shield::Denied);
+        assert_eq!(h.sync(true, &mut memo, &ids(&[FIRST])), Shield::Denied);
         assert!(h.cli.hidden.is_empty());
         assert!(!h.cli.cloak);
         assert_eq!(memo, Ledger::default());
 
         let mut nameless = Hider::new(Fake::default(), String::new());
         assert_eq!(
-            nameless.sync(true, &mut memo, &ids(&[LEFT])),
+            nameless.sync(true, &mut memo, &ids(&[FIRST])),
             Shield::Denied
         );
         assert!(nameless.cli.hidden.is_empty());
@@ -511,14 +510,17 @@ mod tests {
         let mut h = Hider::new(Fake::default(), here.to_owned());
         h.cli.apps = ids(&[elsewhere]);
         let mut memo = Ledger::default();
-        assert_eq!(h.sync(true, &mut memo, &ids(&[LEFT])), Shield::Active(1));
+        assert_eq!(h.sync(true, &mut memo, &ids(&[FIRST])), Shield::Active(1));
         assert_eq!(h.cli.apps, ids(&[here, elsewhere]));
 
         let mut refused = Hider::new(Fake::default(), here.to_owned());
         refused.cli.apps = ids(&[elsewhere]);
         refused.cli.deaf = true;
         let mut memo = Ledger::default();
-        assert_eq!(refused.sync(true, &mut memo, &ids(&[LEFT])), Shield::Denied);
+        assert_eq!(
+            refused.sync(true, &mut memo, &ids(&[FIRST])),
+            Shield::Denied
+        );
         assert!(refused.cli.hidden.is_empty());
         assert!(!refused.cli.cloak);
     }
@@ -528,7 +530,7 @@ mod tests {
         let far = r"C:\Users\ゲーム\EnJoycon.exe";
         let mut h = Hider::new(Fake::default(), far.to_owned());
         let mut memo = Ledger::default();
-        assert_eq!(h.sync(true, &mut memo, &ids(&[LEFT])), Shield::Active(1));
+        assert_eq!(h.sync(true, &mut memo, &ids(&[FIRST])), Shield::Active(1));
         assert_eq!(
             h.cli.tail(0)[..5],
             [
@@ -544,7 +546,7 @@ mod tests {
         behind.cli.apps = ids(&[r"C:\Игры\Outil.exe"]);
         let mut memo = Ledger::default();
         assert_eq!(
-            behind.sync(true, &mut memo, &ids(&[LEFT])),
+            behind.sync(true, &mut memo, &ids(&[FIRST])),
             Shield::Active(1)
         );
         assert_eq!(behind.cli.apps.len(), 2);
@@ -552,13 +554,16 @@ mod tests {
         let mut unsure = Hider::new(Fake::default(), far.to_owned());
         unsure.cli.mute = vec!["--app-reg"];
         let mut memo = Ledger::default();
-        assert_eq!(unsure.sync(true, &mut memo, &ids(&[LEFT])), Shield::Denied);
+        assert_eq!(unsure.sync(true, &mut memo, &ids(&[FIRST])), Shield::Denied);
         assert!(unsure.cli.hidden.is_empty());
 
         let mut ignored = Hider::new(Fake::default(), far.to_owned());
         ignored.cli.deaf = true;
         let mut memo = Ledger::default();
-        assert_eq!(ignored.sync(true, &mut memo, &ids(&[LEFT])), Shield::Denied);
+        assert_eq!(
+            ignored.sync(true, &mut memo, &ids(&[FIRST])),
+            Shield::Denied
+        );
         assert!(ignored.cli.hidden.is_empty());
         assert_eq!(memo, Ledger::default());
     }
@@ -590,40 +595,40 @@ mod tests {
         let mut h = hider();
         h.cli.inverse = true;
         let mut memo = Ledger::default();
-        assert_eq!(h.sync(true, &mut memo, &ids(&[LEFT])), Shield::Inverted);
+        assert_eq!(h.sync(true, &mut memo, &ids(&[FIRST])), Shield::Inverted);
         assert!(h.cli.apps.is_empty());
         assert!(h.cli.hidden.is_empty());
         assert!(!h.cli.cloak);
         assert_eq!(memo, Ledger::default());
 
         h.cli.inverse = false;
-        assert_eq!(h.sync(true, &mut memo, &ids(&[LEFT])), Shield::Active(1));
+        assert_eq!(h.sync(true, &mut memo, &ids(&[FIRST])), Shield::Active(1));
     }
 
     #[test]
     fn a_steady_state_spawns_nothing() {
         let mut h = hider();
         let mut memo = Ledger::default();
-        h.sync(true, &mut memo, &ids(&[LEFT]));
+        h.sync(true, &mut memo, &ids(&[FIRST]));
         let calls = h.cli.calls.len();
-        assert_eq!(h.sync(true, &mut memo, &ids(&[LEFT])), Shield::Active(1));
+        assert_eq!(h.sync(true, &mut memo, &ids(&[FIRST])), Shield::Active(1));
         assert_eq!(h.sync(true, &mut memo, &[]), Shield::Active(0));
         assert_eq!(h.cli.calls.len(), calls);
 
         assert_eq!(
-            h.sync(true, &mut memo, &ids(&[LEFT, RIGHT])),
+            h.sync(true, &mut memo, &ids(&[FIRST, SECOND])),
             Shield::Active(2)
         );
-        assert_eq!(h.cli.tail(calls), vec![format!("--dev-hide {RIGHT}")]);
-        assert_eq!(memo, ledger(&[LEFT, RIGHT], true));
+        assert_eq!(h.cli.tail(calls), vec![format!("--dev-hide {SECOND}")]);
+        assert_eq!(memo, ledger(&[FIRST, SECOND], true));
     }
 
     #[test]
     fn known_controllers_are_hidden_before_they_connect() {
         let mut h = hider();
-        let mut memo = ledger(&[LEFT], false);
+        let mut memo = ledger(&[FIRST], false);
         assert_eq!(h.sync(true, &mut memo, &[]), Shield::Active(0));
-        assert_eq!(h.cli.hidden, ids(&[LEFT]));
+        assert_eq!(h.cli.hidden, ids(&[FIRST]));
         assert!(h.cli.cloak);
     }
 
@@ -631,15 +636,18 @@ mod tests {
     fn turning_it_off_puts_everything_back() {
         let mut h = hider();
         let mut memo = Ledger::default();
-        h.sync(true, &mut memo, &ids(&[LEFT, RIGHT]));
+        h.sync(true, &mut memo, &ids(&[FIRST, SECOND]));
         let calls = h.cli.calls.len();
-        assert_eq!(h.sync(false, &mut memo, &ids(&[LEFT, RIGHT])), Shield::Idle);
+        assert_eq!(
+            h.sync(false, &mut memo, &ids(&[FIRST, SECOND])),
+            Shield::Idle
+        );
         assert_eq!(
             h.cli.tail(calls),
             vec![
                 "--dev-list".to_owned(),
-                format!("--dev-unhide {LEFT}"),
-                format!("--dev-unhide {RIGHT}"),
+                format!("--dev-unhide {FIRST}"),
+                format!("--dev-unhide {SECOND}"),
                 "--cloak-off".to_owned(),
             ]
         );
@@ -648,7 +656,7 @@ mod tests {
         assert_eq!(memo, Ledger::default());
 
         let calls = h.cli.calls.len();
-        assert_eq!(h.sync(false, &mut memo, &ids(&[LEFT])), Shield::Idle);
+        assert_eq!(h.sync(false, &mut memo, &ids(&[FIRST])), Shield::Idle);
         assert_eq!(h.cli.calls.len(), calls);
     }
 
@@ -656,56 +664,59 @@ mod tests {
     fn closing_shows_the_controllers_again_but_remembers_them() {
         let mut h = hider();
         let mut memo = Ledger::default();
-        h.sync(true, &mut memo, &ids(&[LEFT]));
+        h.sync(true, &mut memo, &ids(&[FIRST]));
         assert!(h.release(&mut memo));
         assert!(h.cli.hidden.is_empty());
         assert!(!h.cli.cloak);
-        assert_eq!(memo, ledger(&[LEFT], false));
+        assert_eq!(memo, ledger(&[FIRST], false));
     }
 
     #[test]
     fn closing_also_shows_what_an_earlier_session_left_hidden() {
         let mut h = hider();
-        h.cli.hidden = ids(&[LEFT]);
+        h.cli.hidden = ids(&[FIRST]);
         h.cli.cloak = true;
         h.cli.deaf = true;
-        let mut memo = ledger(&[LEFT], true);
-        assert_eq!(h.sync(true, &mut memo, &ids(&[LEFT])), Shield::Denied);
+        let mut memo = ledger(&[FIRST], true);
+        assert_eq!(h.sync(true, &mut memo, &ids(&[FIRST])), Shield::Denied);
         assert!(h.release(&mut memo));
         assert!(h.cli.hidden.is_empty());
         assert!(!h.cli.cloak);
-        assert_eq!(memo, ledger(&[LEFT], false));
+        assert_eq!(memo, ledger(&[FIRST], false));
     }
 
     #[test]
     fn entries_the_user_made_are_left_alone() {
         let mut h = hider();
-        h.cli.hidden = ids(&[LEFT]);
+        h.cli.hidden = ids(&[FIRST]);
         h.cli.cloak = true;
         let mut memo = Ledger::default();
         assert_eq!(
-            h.sync(true, &mut memo, &ids(&[LEFT, RIGHT])),
+            h.sync(true, &mut memo, &ids(&[FIRST, SECOND])),
             Shield::Active(2)
         );
-        assert_eq!(memo, ledger(&[RIGHT], false));
-        assert!(!h.cli.calls.contains(&format!("--dev-hide {LEFT}")));
+        assert_eq!(memo, ledger(&[SECOND], false));
+        assert!(!h.cli.calls.contains(&format!("--dev-hide {FIRST}")));
 
-        assert_eq!(h.sync(false, &mut memo, &ids(&[LEFT, RIGHT])), Shield::Idle);
-        assert_eq!(h.cli.hidden, ids(&[LEFT]));
+        assert_eq!(
+            h.sync(false, &mut memo, &ids(&[FIRST, SECOND])),
+            Shield::Idle
+        );
+        assert_eq!(h.cli.hidden, ids(&[FIRST]));
         assert!(h.cli.cloak);
     }
 
     #[test]
     fn an_entry_the_user_made_is_hidden_only_once_the_cloak_is_up() {
         let mut h = hider();
-        h.cli.hidden = ids(&[LEFT]);
+        h.cli.hidden = ids(&[FIRST]);
         let mut memo = Ledger::default();
-        assert_eq!(h.sync(true, &mut memo, &ids(&[LEFT])), Shield::Active(1));
+        assert_eq!(h.sync(true, &mut memo, &ids(&[FIRST])), Shield::Active(1));
         assert!(h.cli.cloak);
         assert_eq!(memo, ledger(&[], true));
 
-        assert_eq!(h.sync(false, &mut memo, &ids(&[LEFT])), Shield::Idle);
-        assert_eq!(h.cli.hidden, ids(&[LEFT]));
+        assert_eq!(h.sync(false, &mut memo, &ids(&[FIRST])), Shield::Idle);
+        assert_eq!(h.cli.hidden, ids(&[FIRST]));
         assert!(!h.cli.cloak);
         assert_eq!(memo, Ledger::default());
     }
@@ -713,18 +724,18 @@ mod tests {
     #[test]
     fn leftovers_from_a_crash_are_cleaned_when_turned_off() {
         let mut h = hider();
-        h.cli.hidden = ids(&[LEFT]);
+        h.cli.hidden = ids(&[FIRST]);
         h.cli.cloak = true;
-        let mut memo = ledger(&[LEFT, RIGHT], true);
+        let mut memo = ledger(&[FIRST, SECOND], true);
         assert_eq!(h.sync(false, &mut memo, &[]), Shield::Idle);
         assert!(h.cli.hidden.is_empty());
         assert!(!h.cli.cloak);
         assert_eq!(memo, Ledger::default());
 
         let mut theirs = hider();
-        theirs.cli.hidden = ids(&[LEFT]);
+        theirs.cli.hidden = ids(&[FIRST]);
         theirs.cli.cloak = true;
-        let mut memo = ledger(&[LEFT], false);
+        let mut memo = ledger(&[FIRST], false);
         assert_eq!(theirs.sync(false, &mut memo, &[]), Shield::Idle);
         assert!(theirs.cli.hidden.is_empty());
         assert!(theirs.cli.cloak);
@@ -735,16 +746,16 @@ mod tests {
         let mut h = hider();
         h.cli.dead = true;
         let mut memo = Ledger::default();
-        assert_eq!(h.sync(true, &mut memo, &ids(&[LEFT])), Shield::Silent);
+        assert_eq!(h.sync(true, &mut memo, &ids(&[FIRST])), Shield::Silent);
         assert_eq!(memo, Ledger::default());
         h.cli.dead = false;
-        assert_eq!(h.sync(true, &mut memo, &ids(&[LEFT])), Shield::Active(1));
+        assert_eq!(h.sync(true, &mut memo, &ids(&[FIRST])), Shield::Active(1));
 
         h.cli.dead = true;
-        assert_eq!(h.sync(false, &mut memo, &ids(&[LEFT])), Shield::Silent);
-        assert_eq!(memo, ledger(&[LEFT], true));
+        assert_eq!(h.sync(false, &mut memo, &ids(&[FIRST])), Shield::Silent);
+        assert_eq!(memo, ledger(&[FIRST], true));
         h.cli.dead = false;
-        assert_eq!(h.sync(false, &mut memo, &ids(&[LEFT])), Shield::Idle);
+        assert_eq!(h.sync(false, &mut memo, &ids(&[FIRST])), Shield::Idle);
         assert!(h.cli.hidden.is_empty());
         assert!(!h.cli.cloak);
     }
@@ -755,13 +766,13 @@ mod tests {
         let mut memo = Ledger::default();
         assert_eq!(h.sync(true, &mut memo, &[]), Shield::Active(0));
         h.cli.mute = vec!["--dev-hide", "--dev-list"];
-        assert_eq!(h.sync(true, &mut memo, &ids(&[LEFT])), Shield::Silent);
-        assert_eq!(h.cli.hidden, ids(&[LEFT]));
-        assert_eq!(memo, ledger(&[LEFT], false));
+        assert_eq!(h.sync(true, &mut memo, &ids(&[FIRST])), Shield::Silent);
+        assert_eq!(h.cli.hidden, ids(&[FIRST]));
+        assert_eq!(memo, ledger(&[FIRST], false));
 
         h.cli.mute.clear();
-        assert_eq!(h.sync(true, &mut memo, &ids(&[LEFT])), Shield::Active(1));
-        assert_eq!(h.sync(false, &mut memo, &ids(&[LEFT])), Shield::Idle);
+        assert_eq!(h.sync(true, &mut memo, &ids(&[FIRST])), Shield::Active(1));
+        assert_eq!(h.sync(false, &mut memo, &ids(&[FIRST])), Shield::Idle);
         assert!(h.cli.hidden.is_empty());
         assert!(!h.cli.cloak);
         assert_eq!(memo, Ledger::default());
@@ -770,13 +781,13 @@ mod tests {
         let mut memo = Ledger::default();
         assert_eq!(h.sync(true, &mut memo, &[]), Shield::Active(0));
         h.cli.mute = vec!["--cloak-on", "--cloak-state"];
-        assert_eq!(h.sync(true, &mut memo, &ids(&[LEFT])), Shield::Silent);
+        assert_eq!(h.sync(true, &mut memo, &ids(&[FIRST])), Shield::Silent);
         assert!(h.cli.cloak);
-        assert_eq!(memo, ledger(&[LEFT], true));
+        assert_eq!(memo, ledger(&[FIRST], true));
 
         h.cli.mute.clear();
-        assert_eq!(h.sync(true, &mut memo, &ids(&[LEFT])), Shield::Active(1));
-        assert_eq!(h.sync(false, &mut memo, &ids(&[LEFT])), Shield::Idle);
+        assert_eq!(h.sync(true, &mut memo, &ids(&[FIRST])), Shield::Active(1));
+        assert_eq!(h.sync(false, &mut memo, &ids(&[FIRST])), Shield::Idle);
         assert!(h.cli.hidden.is_empty());
         assert!(!h.cli.cloak);
         assert_eq!(memo, Ledger::default());
@@ -786,9 +797,9 @@ mod tests {
     fn the_guard_waits_for_hidhide_and_for_the_restart() {
         let absent: Option<fn() -> Hider<Fake>> = None;
         let mut slot = Some(hider());
-        let mut memo = ledger(&[LEFT], true);
+        let mut memo = ledger(&[FIRST], true);
         assert_eq!(
-            guard(&mut slot, absent, true, false, &mut memo, &ids(&[LEFT])),
+            guard(&mut slot, absent, true, false, &mut memo, &ids(&[FIRST])),
             Shield::Absent
         );
         assert!(slot.is_none());
@@ -802,7 +813,7 @@ mod tests {
                 true,
                 true,
                 &mut memo,
-                &ids(&[LEFT])
+                &ids(&[FIRST])
             ),
             Shield::Restart
         );
@@ -813,7 +824,7 @@ mod tests {
                 false,
                 true,
                 &mut memo,
-                &ids(&[LEFT])
+                &ids(&[FIRST])
             ),
             Shield::Idle
         );
@@ -824,7 +835,7 @@ mod tests {
                 false,
                 false,
                 &mut memo,
-                &ids(&[LEFT])
+                &ids(&[FIRST])
             ),
             Shield::Idle
         );
@@ -838,11 +849,11 @@ mod tests {
                 true,
                 false,
                 &mut memo,
-                &ids(&[LEFT])
+                &ids(&[FIRST])
             ),
             Shield::Active(1)
         );
-        assert_eq!(memo, ledger(&[LEFT], true));
+        assert_eq!(memo, ledger(&[FIRST], true));
         assert_eq!(
             guard(
                 &mut slot,
@@ -850,7 +861,7 @@ mod tests {
                 true,
                 false,
                 &mut memo,
-                &ids(&[LEFT])
+                &ids(&[FIRST])
             ),
             Shield::Active(1)
         );
@@ -867,12 +878,12 @@ mod tests {
         let crashed = || {
             let mut h = hider();
             h.cli.apps = ids(&[EXE]);
-            h.cli.hidden = ids(&[LEFT]);
+            h.cli.hidden = ids(&[FIRST]);
             h.cli.cloak = true;
             h
         };
         let mut slot = None;
-        let mut memo = ledger(&[LEFT], true);
+        let mut memo = ledger(&[FIRST], true);
         assert_eq!(
             guard(&mut slot, Some(crashed), false, false, &mut memo, &[]),
             Shield::Idle
@@ -977,17 +988,17 @@ mod tests {
     fn derives_the_instance_path_from_the_interface_path() {
         assert_eq!(
             instance_from_path(
-                r"\\?\HID#{00001124-0000-1000-8000-00805f9b34fb}_VID&0002057e_PID&2006#8&2c4e5d7&2&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}"
+                r"\\?\HID#{00001124-0000-1000-8000-00805f9b34fb}_VID&0002045e_PID&02e0#8&2c4e5d7&2&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}"
             )
             .as_deref(),
-            Some(LEFT)
+            Some(FIRST)
         );
         assert_eq!(
             instance_from_path(
-                r"\\?\hid#vid_057e&pid_2009#7&1a2b3c&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}"
+                r"\\?\hid#vid_045e&pid_0b12&ig_00#7&1a2b3c&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}"
             )
             .as_deref(),
-            Some(r"HID\VID_057E&PID_2009\7&1A2B3C&0&0000")
+            Some(r"HID\VID_045E&PID_0B12&IG_00\7&1A2B3C&0&0000")
         );
         assert_eq!(instance_from_path("/dev/hidraw3"), None);
         assert_eq!(instance_from_path(r"\\?\HID#{4d1e55b2}"), None);

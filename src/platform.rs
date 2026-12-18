@@ -1159,10 +1159,10 @@ mod tests {
         assert!(executable().to_lowercase().ends_with(".exe"));
         assert_eq!(
             instance_id(
-                r"\\?\hid#vid_057e&pid_2009#7&1a2b3c&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}"
+                r"\\?\hid#vid_045e&pid_0b12&ig_00#7&1a2b3c&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}"
             )
             .as_deref(),
-            Some(r"HID\VID_057E&PID_2009\7&1A2B3C&0&0000")
+            Some(r"HID\VID_045E&PID_0B12&IG_00\7&1A2B3C&0&0000")
         );
         let _ = hidhide_cli();
         assert_eq!(
