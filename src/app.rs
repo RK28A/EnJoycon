@@ -274,20 +274,22 @@ fn cross(painter: &Painter, center: Pos2, pad: &PadState, accent: Color32) {
 
 fn pill(painter: &Painter, rect: Rect, label: &str, fill: Option<Rect>, accent: Color32) {
     let radius = rect.height() / 2.0;
+    let write = |painter: &Painter, color: Color32| {
+        painter.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            label,
+            theme::font(Weight::Heavy, theme::CAPTION),
+            color,
+        );
+    };
     painter.rect_filled(rect, radius, theme::INK);
+    write(painter, theme::PAPER);
     if let Some(fill) = fill {
-        painter
-            .with_clip_rect(fill)
-            .rect_filled(rect.shrink(2.0), radius - 2.0, accent);
+        let inside = painter.with_clip_rect(fill);
+        inside.rect_filled(rect.shrink(2.0), radius - 2.0, accent);
+        write(&inside, theme::INK);
     }
-    let covered = fill.is_some_and(|fill| fill.contains(rect.center()));
-    painter.text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        label,
-        theme::font(Weight::Heavy, theme::CAPTION),
-        if covered { theme::INK } else { theme::PAPER },
-    );
 }
 
 fn shoulders(painter: &Painter, rect: Rect, side: Side, pad: &PadState) {
